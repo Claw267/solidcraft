@@ -17,7 +17,7 @@ use solidcore_ops::network::{
 use solidcore_record::brep::Brep;
 use solidcore_record::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_geom::brep::eval::CurveEval;
-use solidcraft_geom::bspline::NurbsSurface;
+use solidcraft_geom::bspline::{HPoint, NurbsSurface};
 use solidcraft_geom::prelude::*;
 
 use crate::body::Body;
@@ -448,6 +448,68 @@ fn path_pieces(path: &PointPath) -> Result<Vec<(solidcore_record::brep::Curve, [
         });
     }
     Ok(out)
+}
+
+/// Adapt a single polynomial guide span at the planar support edges it meets.
+/// Elevation makes room for two independent second-order endpoint conditions.
+pub fn adapt_boundary_guide(path: &PointPath, sections: &[BoundaryCurve<'_>]) -> Result<PointPath> {
+    use solidcore_record::brep::Curve;
+    let segments = path.segs()?;
+    let [seg] = segments.as_slice() else {
+        return Err(KernelError::Invalid("guide adaptation needs one polynomial spline span".into()));
+    };
+    let ends = [seg.start(), seg.end()];
+    let mut planes = [None; 2];
+    for section in sections.iter().filter(|s| s.continuity != Continuity::G0) {
+        let CurveSource::Edges { body, at } = &section.source else { continue };
+        let (chain, _) = crate::surfaces::picked_chain(body, at)?;
+        let record = body.record();
+        for (index, _) in chain {
+            let Some([use_]) = record.edges.get(index).map(|edge| edge.uses.as_slice()) else { continue };
+            let Some(plane) = body.planar_face(use_.face as usize) else { continue };
+            let matches = ends.map(|p| plane.height(p).abs() <= CROSS_TOLERANCE);
+            let stop = match matches {
+                [true, false] => 0,
+                [false, true] => 1,
+                _ => continue,
+            };
+            if !body.closest_to_point(&[], &[index], ends[stop].into())?.is_some_and(|result| result.distance <= CROSS_TOLERANCE) {
+                continue;
+            }
+            let count = if section.continuity == Continuity::G2 { 2 } else { 1 };
+            planes[stop] = Some((Plane { origin: ends[stop], ..plane }, count));
+        }
+    }
+    if planes.iter().all(Option::is_none) {
+        return Ok(path.clone());
+    }
+    let pieces = path_pieces(path)?;
+    let [(curve, interval)] = pieces.as_slice() else {
+        return Err(KernelError::Invalid("guide adaptation needs one polynomial spline span".into()));
+    };
+    let Some(Curve::Spline { knots, points }) = as_spline(curve.clone(), *interval) else {
+        return Err(KernelError::Invalid("guide adaptation needs a non-rational spline".into()));
+    };
+    let degree = points.len().saturating_sub(1);
+    let curve = Curve::Spline { knots, points };
+    let (Curve::Spline { mut points, .. }, _) =
+        solidcore_ops::curve_knots::set_degree(&curve, degree.max(5), 0.0).map_err(|e| KernelError::Invalid(format!("guide adaptation: {e}")))?
+    else {
+        return Err(KernelError::Invalid("guide adaptation needs a non-rational spline".into()));
+    };
+    for (stop, placement) in planes.into_iter().enumerate() {
+        let Some((plane, count)) = placement else { continue };
+        for offset in 1..=count {
+            let index = if stop == 0 { offset } else { points.len().saturating_sub(1 + offset) };
+            if let Some(point) = points.get_mut(index) {
+                let projected = plane.to_world(plane.to_local(Vec3::from(*point)));
+                *point = projected.into();
+            }
+        }
+    }
+    let controls = points.into_iter().map(|p| HPoint::weighted(Vec3::from(p), 1.0)).collect::<Vec<_>>();
+    let bezier = crate::SpaceBezier::new(&controls).ok_or_else(|| KernelError::Invalid("guide adaptation could not build the spline span".into()))?;
+    Ok(PointPath { pieces: vec![crate::PathPiece::Segs(vec![PathSeg::Bezier(bezier)])] })
 }
 
 /// The record curve `c` as a spline on its own parameter over `interval` (a line as a degree-1

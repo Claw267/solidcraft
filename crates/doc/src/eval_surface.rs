@@ -849,7 +849,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             stays_a_surface(st, *stays_surface);
             Ok(())
         }
-        FeatureKind::SurfaceLoft { sections, continuity, crown, rails, rail_fit, faced, stays_surface, connectors, leave } => {
+        FeatureKind::SurfaceLoft { sections, continuity, crown, rails, rail_fit, adapt_guide, faced, stays_surface, connectors, leave } => {
             use kernel::Continuity::{G0, G1};
             let in_space = sections.iter().any(|s| section_in_space(st, s));
             let sketch_only = sections.iter().all(|s| s.body.is_none());
@@ -887,10 +887,10 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 _ => None,
             };
             if !at_g0 && !rails.is_empty() {
-                if !rail_fit.is_scale() || *crown != [0.0, 0.0] {
-                    return Err(DocError::Invalid("a guided G1/G2 surface loft needs Scale guide fit and zero end crown".into()));
+                if !rail_fit.is_scale() {
+                    return Err(DocError::Invalid("a guided G1/G2 surface loft needs Scale guide fit".into()));
                 }
-                let body = guided_continuity_loft(doc, st, f, sections, *continuity, rails)?;
+                let body = guided_continuity_loft(doc, st, f, sections, *continuity, *crown, rails, *adapt_guide)?;
                 push_sheet(st, f, numbered(body));
                 stays_a_surface(st, *stays_surface);
                 return Ok(());
@@ -1824,7 +1824,9 @@ fn guided_continuity_loft(
     f: &Feature,
     sections: &[SheetSection],
     continuity: [kernel::Continuity; 2],
+    crown: [f64; 2],
     rails: &[crate::SweepRail],
+    adapt_guide: bool,
 ) -> Result<kernel::Body> {
     use kernel::Continuity::{G0, G1, G2};
     let mut resolved = Vec::with_capacity(sections.len());
@@ -1860,7 +1862,18 @@ fn guided_continuity_loft(
                 NetSource::Sketch(ss.plane, chain)
             }
         };
-        resolved.push((label, source, order, 1.0));
+        // The network scales its first derivative by strength and its normal second
+        // derivative by strength squared, preserving the selected continuity.
+        let strength = match order {
+            G0 => 1.0,
+            _ if index == 0 => 1.0 + crown[0],
+            _ => 1.0 + crown[1],
+        };
+        if !strength.is_finite() || !(kernel::MIN_TANGENT_STRENGTH - f64::EPSILON..=kernel::MAX_TANGENT_STRENGTH).contains(&strength) {
+            return Err(DocError::Invalid(format!("{label}: guided loft bulge must be between -0.9 and 2")));
+        }
+        let strength = strength.max(kernel::MIN_TANGENT_STRENGTH);
+        resolved.push((label, source, order, strength));
     }
     let rails = super::rail_curves(doc, st, rails, f.component)?;
     // Multiple crossing curves bound a network and can trim the section ends. The loft
@@ -1873,8 +1886,10 @@ fn guided_continuity_loft(
         Some(path) => path,
         None => kernel::PointPath { pieces: vec![kernel::PathPiece::Segs(super::path_segments_at(curves, start, None)?)] },
     };
+    let sections = network_curves(&resolved);
+    let path = if adapt_guide { kernel::adapt_boundary_guide(&path, &sections)? } else { path };
     let guide = kernel::BoundaryCurve { label: "Guide".into(), source: kernel::CurveSource::ExactPath(&path), continuity: G0, strength: 1.0 };
-    Ok(kernel::boundary_surface(&network_curves(&resolved), &[guide])?)
+    Ok(kernel::boundary_surface(&sections, &[guide])?)
 }
 
 /// A multi-section blend: every section as frames, the body ones read off the face their edge

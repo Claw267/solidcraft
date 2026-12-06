@@ -300,6 +300,7 @@ pub use boundary_network::MAX_EDGE_PICKS;
 pub use boundary_network::MAX_NETWORK_CURVES;
 pub use boundary_network::MAX_TANGENT_STRENGTH;
 pub use boundary_network::MIN_TANGENT_STRENGTH;
+pub use boundary_network::adapt_boundary_guide;
 pub use boundary_network::boundary_join;
 pub use boundary_network::boundary_surface;
 pub use bridge::Frame;
