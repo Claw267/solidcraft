@@ -1629,17 +1629,45 @@ pub fn loft_sheet_shaped(
     lofted_sheet(sections, Some(joins), rails, fit, faced, shape)
 }
 
-/// A section of a surface loft in space: either a planar chain of sketch segments on its plane,
-/// or a chain of 3D sketch curves ([`crate::PointPath`]).
+/// A section of a surface loft in space: a planar sketch chain, a chain of 3D sketch
+/// curves ([`crate::PointPath`]), or the curves of a body's picked edges.
 #[derive(Clone, Debug)]
 pub enum SpaceLoftSection {
     Planar { plane: Plane, segs: Vec<Seg2> },
     Space(crate::PointPath),
+    Edges(Vec<solidcraft_geom::bspline::CurveN<4>>),
 }
 
-/// [`loft_sheet_with_rails`] for sections that include 3D sketch curves (or mixed planar and 3D
-/// sketch sections), all open, following 1…16 guide rails (`fit` saying how they reshape the
-/// sections between). Closed sections are refused.
+impl SpaceLoftSection {
+    /// An open section through a connected chain of picked body edges.
+    pub fn from_edges(body: &Body, picks: &[Vec3]) -> Result<Self> {
+        body.require_brep("surface loft")?;
+        if picks.is_empty() || picks.len() > 10_000 || picks.iter().any(|p| !p.is_finite()) {
+            return Err(invalid("pick 1 to 10000 points on the edges of a loft section"));
+        }
+        let (chain, closed) = picked_chain(body, picks)?;
+        if closed {
+            return Err(invalid("not supported yet: a closed edge section in a loft with guide rails"));
+        }
+        if chain.len() > 4096 {
+            return Err(invalid("a loft section has too many curves"));
+        }
+        let curves = chain.into_iter().map(|(edge, forward)| crate::loft_rails::edge_nurbs(body.record(), edge, forward)).collect::<Result<_>>()?;
+        Ok(Self::Edges(curves))
+    }
+
+    /// The start point used to orient the guide inputs.
+    pub fn start(&self) -> Option<Vec3> {
+        match self {
+            Self::Planar { plane, segs } => segs.first().map(|seg| plane.to_world(seg.start())),
+            Self::Space(path) => path.points().first().copied(),
+            Self::Edges(curves) => crate::loft_rails::curve_ends(curves.first()?).map(|(a, _)| a),
+        }
+    }
+}
+
+/// [`loft_sheet_with_rails`] for open sections that include 3D sketch curves or body edges,
+/// following 1…16 guide rails (`fit` saying how they reshape the sections between).
 pub fn loft_sheet_space_with_rails(sections: &[SpaceLoftSection], rails: &[Vec<Vec3>], fit: crate::RailFit) -> Result<Body> {
     lofted_sheet_space(sections, None, rails, fit, true)
 }
@@ -2172,7 +2200,7 @@ fn loft_runs(sections: &[(Vec<solidcraft_geom::bspline::CurveN<4>>, Vec<bool>)],
     solidcore_ops::sweep::loft_runs(&given, false, tangent).map_err(|e| failed(format!("surface loft: the sections' curves: {e}")))
 }
 
-/// Open planar or 3D sketch sections converted to exact homogeneous NURBS curves, each turned so
+/// Open sections converted to exact homogeneous NURBS curves, each turned so
 /// it runs the way the one before it does, as runs ([`open_sections`]): with `joins`, a planar
 /// section's pieces joined where `joins` says they come from one sketch curve, a 3D section's
 /// within each 3D sketch curve of its path; without, every piece a run of its own. Closed
@@ -2207,6 +2235,22 @@ fn open_space_sections(sections: &[SpaceLoftSection], joins: Option<&[Vec<bool>]
                     (0..segs.len()).map(|i| i > 0 && joins.and_then(|j| j.get(k)).and_then(|j| j.get(i)).copied().unwrap_or(false)).collect();
                 offset += segs.len();
                 raw.push(Raw { plane: Some(*plane), items, joined });
+            }
+            SpaceLoftSection::Edges(curves) => {
+                let (Some(first), Some(last)) = (curves.first(), curves.last()) else {
+                    return Err(invalid("a loft section has no curves"));
+                };
+                if curves.len() > 4096 {
+                    return Err(invalid("a loft section has too many curves"));
+                }
+                let (start, _) = crate::loft_rails::curve_ends(first).ok_or_else(|| invalid("a loft edge cannot be evaluated"))?;
+                let (_, end) = crate::loft_rails::curve_ends(last).ok_or_else(|| invalid("a loft edge cannot be evaluated"))?;
+                if start.dist(end) <= 1e-6 {
+                    return Err(invalid("not supported yet: a closed edge section in a loft with guide rails"));
+                }
+                let items = curves.iter().cloned().enumerate().map(|(i, c)| (c, None, offset + i)).collect();
+                offset += curves.len();
+                raw.push(Raw { plane: None, items, joined: vec![false; curves.len()] });
             }
             SpaceLoftSection::Space(path) => {
                 let segs = path.segs_by_piece()?;

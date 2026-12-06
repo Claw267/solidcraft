@@ -480,6 +480,64 @@ fn a_surface_loft_follows_a_rail_of_curves_from_two_sketches() {
     assert!((m.area - area).abs() < 2e-3 * area, "area {} vs {area}", m.area);
 }
 
+/// A box edge and two sketch sections form a 10 × 30 mm sheet along a straight guide.
+#[test]
+fn a_surface_loft_follows_a_rail_with_a_body_edge_section() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Box"}));
+    for (name, z) in [("Middle", 25), ("High", 40)] {
+        run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["section"]}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Guide"}));
+    run(&mut s, "sketch.line", json!({"points": [[10, -10], [10, -40]], "ids": ["rail"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let mut params = json!({
+        "sections": [{"body": "Box", "edges": [[5, 0, 10]]}, {"sketch": "Middle", "curves": ["section"]}, {"sketch": "High", "curves": ["section"]}],
+        "rails": [{"sketch": "Guide", "curves": ["rail"]}],
+        "body_name": "Sheet"
+    });
+    run(&mut s, "surface.loft", params.clone());
+    let area = measure(&s, "Sheet").area;
+    assert!((area - 300.0).abs() < 1e-4, "{area}");
+    params["continuity"] = json!(["g1", "g0"]);
+    params["body_name"] = json!("TangentSheet");
+    let error = s.execute("surface.loft", &params).unwrap_err();
+    assert!(error.to_string().contains("G1 and G2 need an open edge of a surface"), "{error}");
+}
+
+/// A guided continuation between coplanar supports keeps its 10 × 30 mm extension at G1
+/// and G2. The guide runs within the plane, so it meets both continuity conditions.
+#[test]
+fn a_surface_loft_follows_a_rail_with_g1_or_g2_at_a_sheet_edge() {
+    let mut s = Session::default();
+    for (name, z) in [("Base", 0), ("Middle", 25), ("High", 40)] {
+        run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["section"]}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    run(&mut s, "surface.extrude", json!({"sketch": "Base", "curves": ["section"], "distance": 10, "body_name": "Support"}));
+    run(&mut s, "surface.extrude", json!({"sketch": "High", "curves": ["section"], "distance": 10, "body_name": "FarSupport"}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Guide"}));
+    run(&mut s, "sketch.line", json!({"points": [[10, -10], [10, -40]], "ids": ["rail"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    for (order, name) in [("g1", "TangentSheet"), ("g2", "CurvatureSheet")] {
+        run(
+            &mut s,
+            "surface.loft",
+            json!({
+                "sections": [{"body": "Support", "edges": [[5, 0, 10]]}, {"sketch": "Middle", "curves": ["section"]}, {"body": "FarSupport", "edges": [[5, 0, 40]]}],
+                "rails": [{"sketch": "Guide", "curves": ["rail"]}],
+                "continuity": [order, order],
+                "body_name": name
+            }),
+        );
+        let area = measure(&s, name).area;
+        assert!((area - 300.0).abs() < 1e-4, "{order}: {area}");
+    }
+}
+
 /// A rail's pieces from other sketches are refused when they do not join the rest end to end,
 /// name no sketch or curve, or a sketch that is not there; the design is left as it was.
 #[test]

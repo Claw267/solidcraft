@@ -70,6 +70,8 @@ pub enum CurveSource<'a> {
     /// side is proved against the path's own curves (each span of a drawn spline, each arc, each
     /// line), one proof a curve, not against each line between two of those points.
     Path(&'a PointPath),
+    /// A path supplied to the solver as its original curve segments.
+    ExactPath(&'a PointPath),
     /// A chain of a body's edges, each picked by a point on it.
     Edges { body: &'a Body, at: Vec<Vec3> },
     /// A side collapsed to a point: the apex of a three-sided patch, where the sides beside it
@@ -332,6 +334,7 @@ pub fn boundary_surface(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<Body
                 }
                 CurveSource::Points(pts) => OpsCurve::Points(pts.iter().map(|p| [p.x, p.y, p.z]).collect()),
                 CurveSource::Path(path) => OpsCurve::Points(path.points().iter().map(|p| [p.x, p.y, p.z]).collect()),
+                CurveSource::ExactPath(path) => OpsCurve::Sketch(path_pieces(path)?),
                 CurveSource::Point(p) => {
                     if !p.is_finite() {
                         return Err(KernelError::Invalid(format!("{} is not a finite point", c.label)));
@@ -489,7 +492,7 @@ fn input_curves(c: &BoundaryCurve) -> Result<Option<Vec<(solidcore_record::brep:
                 }
             }
         }
-        CurveSource::Path(path) => {
+        CurveSource::Path(path) | CurveSource::ExactPath(path) => {
             for (curve, interval) in path_pieces(path)? {
                 let Some(curve) = as_spline(curve, interval) else {
                     return Err(unproved(&c.label, "a curve has no spline form"));
