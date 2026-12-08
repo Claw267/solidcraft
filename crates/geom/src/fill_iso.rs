@@ -145,7 +145,7 @@ const ROUNDS: usize = 3;
 const SPOKE_CORRECTIONS: usize = 3;
 /// Leave the seam vertices to the adjacent boundary and corner conditions.
 const SPOKE_CHECK_MARGIN: f64 = 0.05;
-const SPOKE_STEPS: [f64; 8] = [1.0, 0.5, 0.25, 0.125, 0.0625, 0.03125, 0.015625, 0.0078125];
+const CORRECTION_STEPS: [f64; 8] = [1.0, 0.5, 0.25, 0.125, 0.0625, 0.03125, 0.015625, 0.0078125];
 /// The share of a side, from a clashing corner or the centre, whose stations are not held to
 /// the angle tolerance.
 const CLASH_SHARE: f64 = 0.15;
@@ -155,6 +155,8 @@ const CLASH_SHARE: f64 = 0.15;
 const CORNER_SHARE: f64 = 0.1;
 /// How many points each way the fold check samples.
 const FOLD_SAMPLES: usize = 24;
+/// Subdivision limit when adjacent normals on the fold grid disagree.
+const FOLD_SUBDIVISIONS: usize = 8;
 /// How far, relative to one, the corners' weights may disagree once the edges are scaled.
 const WEIGHT_TOL: f64 = 1e-9;
 /// Six-point Gauss–Legendre nodes and weights on `[−1, 1]` (exact to degree 11: the Gram
@@ -1717,8 +1719,12 @@ fn solve(mut quilt: Quilt, stations: &[Station], spec: &IsoSpec) -> SplineResult
     let controls = quilt.patches.iter().flat_map(|patch| patch.net.iter().copied());
     let regularization = solidcraft_kernel_services::form_fill::guide_regularization(controls, spec.points, spec.tol);
     let mut solution: Option<Vec<Vec3>> = None;
+    let mut boundary_fit_done = false;
     'fit: for round in 0..rounds + SPOKE_CORRECTIONS {
         let improve_seams = round >= rounds;
+        if boundary_fit_done && !improve_seams {
+            continue;
+        }
         let local_step = round > rounds;
         let margin = if local_step { SPOKE_CHECK_MARGIN } else { CORNER_SHARE };
         if improve_seams
@@ -1779,10 +1785,10 @@ fn solve(mut quilt: Quilt, stations: &[Station], spec: &IsoSpec) -> SplineResult
         if improve_seams {
             // A full step may fold a narrow sector. Keep the last accepted fit unless a
             // smaller step improves the seams and preserves the exterior conditions.
-            let Some(original) = solution else { break };
-            let Ok(candidate) = solve_spoke_correction(&mut quilt, stations, &original, &rows, &energy, regularization) else { break };
-            let local = local_step.then(|| regular_spoke_step(&mut quilt, &original, &candidate));
-            let uniform = SPOKE_STEPS.into_iter().map(|step| original.iter().zip(&candidate).map(|(&a, &b)| a + (b - a) * step).collect());
+            let Some(original) = solution.as_deref() else { break };
+            let Ok(candidate) = solve_spoke_correction(&mut quilt, stations, original, &rows, &energy, regularization) else { break };
+            let local = local_step.then(|| regular_spoke_step(&mut quilt, original, &candidate));
+            let uniform = CORRECTION_STEPS.into_iter().map(|step| original.iter().zip(&candidate).map(|(&a, &b)| a + (b - a) * step).collect());
             for blended in local.into_iter().chain(uniform) {
                 quilt.set(&blended);
                 let candidate_points: Vec<_> = spec.points.iter().map(|p| nearest(&quilt, *p)).collect();
@@ -1800,14 +1806,55 @@ fn solve(mut quilt: Quilt, stations: &[Station], spec: &IsoSpec) -> SplineResult
                     continue 'fit;
                 }
             }
-            quilt.set(&original);
-            break;
+            quilt.set(original);
+            if local_step {
+                break;
+            }
+            // The first pass blends all sectors equally. A narrow sector may block it
+            // even when a step scaled per sector can improve the same junction.
+            continue;
         }
         let solved = least_squares(&quilt, &rows, &energy, regularization, false)?;
+        let previous_valid = top >= 2
+            && solution.is_some()
+            && report.normal_excess <= spec.angle_tol
+            && report.point_deviation <= spec.tol
+            && !quilt.patches.iter().any(folds);
         quilt.set(&solved);
+        let candidate_points: Vec<_> = spec.points.iter().map(|p| nearest(&quilt, *p)).collect();
+        let (next, directions) = measure(&quilt, stations, spec.points, &candidate_points, spoke_count)?;
+        if let Some(original) = solution.as_ref().filter(|_| previous_valid)
+            && (next.normal_excess > spec.angle_tol || next.point_deviation > spec.tol || quilt.patches.iter().any(folds))
+        {
+            // The higher-order rows are linearised. Keep a valid tangent fit when a full
+            // step overshoots, and use a shorter step only if it improves curvature.
+            for step in CORRECTION_STEPS.into_iter().skip(1) {
+                let blended: Vec<_> = original.iter().zip(&solved).map(|(&a, &b)| a + (b - a) * step).collect();
+                quilt.set(&blended);
+                if quilt.patches.iter().any(folds) {
+                    continue;
+                }
+                let points: Vec<_> = spec.points.iter().map(|p| nearest(&quilt, *p)).collect();
+                let Ok((next, directions)) = measure(&quilt, stations, spec.points, &points, spoke_count) else { continue };
+                if next.normal_excess <= spec.angle_tol
+                    && next.point_deviation <= spec.tol
+                    && next.jumps.iter().zip(report.jumps).all(|(&x, y)| x <= y)
+                    && next.jumps != report.jumps
+                {
+                    solution = Some(blended);
+                    report = next;
+                    along = directions;
+                    located = points;
+                    continue 'fit;
+                }
+            }
+            quilt.set(original);
+            boundary_fit_done = true;
+            continue;
+        }
         solution = Some(solved);
-        located = spec.points.iter().map(|p| nearest(&quilt, *p)).collect();
-        (report, along) = measure(&quilt, stations, spec.points, &located, spoke_count)?;
+        located = candidate_points;
+        (report, along) = (next, directions);
         let relinearise = top >= 2 || !spec.points.is_empty();
         if !relinearise && round == 0 {
             break;
@@ -1821,7 +1868,7 @@ fn solve(mut quilt: Quilt, stations: &[Station], spec: &IsoSpec) -> SplineResult
 fn regular_spoke_step(quilt: &mut Quilt, original: &[Vec3], candidate: &[Vec3]) -> Vec<Vec3> {
     let mut result = original.to_vec();
     for (patch, slots) in quilt.patches.iter_mut().zip(&quilt.slots) {
-        for step in SPOKE_STEPS {
+        for step in CORRECTION_STEPS {
             for (point, slot) in patch.net.iter_mut().zip(slots) {
                 if let Some((a, b)) = slot.and_then(|id| original.get(id).zip(candidate.get(id))) {
                     *point = *a + (*b - *a) * step;
@@ -2368,22 +2415,20 @@ fn nearest(quilt: &Quilt, p: Vec3) -> (usize, [f64; 2]) {
     (k, [u, v])
 }
 
-/// Whether a patch folds back on itself: on a grid of its parameters, its normal reverses between
-/// neighbouring points (the surface turns back over itself), or vanishes inside it. A patch may
-/// turn its normal through more than a right angle overall (a dome meeting a tube's wall, a
-/// window round more than half a cylinder): only a reversal between neighbours is a fold. The
-/// normal may vanish at a corner (where two sides run on straight, as on a closed loop's pieces)
-/// and on a three-sided patch's pole at u = 0.
+/// Look for a vanishing normal or a reversal that persists under subdivision. A regular
+/// surface can turn sharply between two grid points, so an obtuse angle alone is ambiguous.
+/// A vanishing normal is allowed at a corner and on a three-sided patch's pole at u = 0.
 fn folds(patch: &Patch) -> bool {
     let n = FOLD_SAMPLES;
     if patch.normal(0.5, 0.5).is_none() {
         return true;
     }
-    let at = |i: usize, j: usize| patch.normal(i as f64 / n as f64, j as f64 / n as f64);
+    let uv = |i, j| [i as f64 / n as f64, j as f64 / n as f64];
     let mut grid: Vec<Option<Vec3>> = Vec::with_capacity((n + 1) * (n + 1));
     for i in 0..=n {
         for j in 0..=n {
-            let normal = at(i, j);
+            let [u, v] = uv(i, j);
+            let normal = patch.normal(u, v);
             let excused = (patch.pole && i == 0) || ((i == 0 || i == n) && (j == 0 || j == n));
             if normal.is_none() && !excused {
                 return true;
@@ -2396,13 +2441,25 @@ fn folds(patch: &Patch) -> bool {
         for j in 0..=n {
             let Some(a) = get(i, j) else { continue };
             for (k, l) in [(i + 1, j), (i, j + 1)] {
-                if k <= n && l <= n && get(k, l).is_some_and(|b| a.dot(b) <= 0.0) {
+                if k <= n && l <= n && get(k, l).is_some_and(|b| normal_reversal(patch, (uv(i, j), a), (uv(k, l), b), FOLD_SUBDIVISIONS)) {
                     return true;
                 }
             }
         }
     }
     false
+}
+
+fn normal_reversal(patch: &Patch, a: ([f64; 2], Vec3), b: ([f64; 2], Vec3), remaining: usize) -> bool {
+    if a.1.dot(b.1) > 0.0 {
+        return false;
+    }
+    if remaining == 0 {
+        return true;
+    }
+    let mid = [(a.0[0] + b.0[0]) * 0.5, (a.0[1] + b.0[1]) * 0.5];
+    let Some(normal) = patch.normal(mid[0], mid[1]) else { return true };
+    normal_reversal(patch, a, (mid, normal), remaining - 1) || normal_reversal(patch, (mid, normal), b, remaining - 1)
 }
 
 /// The fill with its middle filled out by `crown` times the loop's `size` along the normals (to

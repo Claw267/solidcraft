@@ -300,6 +300,25 @@ fn a_spoke_compares_normal_curvature_with_different_parameter_speeds() {
 }
 
 #[test]
+fn a_fast_normal_turn_is_distinguished_from_a_fold() {
+    let space = Space::new(2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap();
+    let basis =
+        solidcraft_kernel_services::form_fill::TensorBasis::new([2, 2], [space.knots().to_vec(), space.knots().to_vec()], vec![1.0; 9]).unwrap();
+    // The turn is halfway between two grid samples. In the first surface x = u keeps
+    // the Jacobian nonzero everywhere. With x constant it vanishes at the turn.
+    let turn = 11.5 / FOLD_SAMPLES as f64;
+    let heights = [0.0, -100.0 * turn, 100.0 * (1.0 - 2.0 * turn)];
+    let net = |width: f64| (0..3).flat_map(|j| (0..3).map(move |i| Vec3::new(width * i as f64 / 2.0, j as f64 / 2.0, heights[i]))).collect();
+    let mut patch = Patch { spaces: [space.clone(), space], net: net(1.0), basis, rational: false, pole: false };
+    let before = patch.normal(11.0 / FOLD_SAMPLES as f64, 0.5).unwrap();
+    let after = patch.normal(12.0 / FOLD_SAMPLES as f64, 0.5).unwrap();
+    assert!(before.dot(after) < 0.0, "the coarse grid sees an obtuse angle");
+    assert!(!folds(&patch), "a regular parabolic panel turns through more than 90° in one grid interval");
+    patch.net = net(0.0);
+    assert!(folds(&patch), "the two sides of the planar fold have opposite normals");
+}
+
+#[test]
 fn a_narrow_sector_does_not_limit_the_other_sectors_step() {
     let space = Space::new(2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap();
     let basis =
