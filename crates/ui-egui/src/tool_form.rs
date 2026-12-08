@@ -173,7 +173,9 @@ fn show(
                     *picked = response.inner;
                 }
             } else if let Some(picked) = picked {
-                *picked = kit::row(ui, label, |ui| kit::dropdown_picked(ui, id, selected, options));
+                let (response, chose) = kit::row(ui, label, |ui| kit::dropdown_pick_with_keyboard_close(ui, id, selected, options));
+                *control_rect = Some(response.rect);
+                *picked = chose;
             } else {
                 *control_rect = Some(kit::row(ui, label, |ui| kit::dropdown_with_keyboard_close(ui, id, selected, options)).rect);
             }

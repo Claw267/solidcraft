@@ -300,13 +300,18 @@ fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody, i: usize) -> b
                 hovered: false,
                 focused: false,
                 activated: false,
+                order_picked: false,
             }
         })
         .collect();
     let mut fields = Vec::new();
     for (draft, curve) in drafts.iter_mut().zip(&listed) {
         if matches!(curve.chain, Chain::Edges { .. }) {
-            let order = Field::choice(&draft.continuity_id, &draft.continuity_label, &mut draft.selected, &labels);
+            let order = if patch {
+                Field::pick_choice(&draft.continuity_id, &draft.continuity_label, &mut draft.selected, &labels, &mut draft.order_picked)
+            } else {
+                Field::choice(&draft.continuity_id, &draft.continuity_label, &mut draft.selected, &labels)
+            };
             let mut children = vec![order.with_help(&tip)];
             if draft.before != Continuity::G0 {
                 children.push(
@@ -343,16 +348,16 @@ fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody, i: usize) -> b
     let enter = render(host, [Field::accessory(&format!("boundary_curves_{i}"), Accessory::Scroll { visible_rows: 10, children: fields })]);
     let mut hovered = None;
     let mut remove = None;
+    let mut activated = None;
+    let mut focused = None;
     for (draft, curve) in drafts.into_iter().zip(&listed) {
         let sels: Vec<_> = curve.picks.iter().filter_map(|k| picks.get(*k)).collect();
         let patch_order = draft.selected.checked_sub(1).and_then(|j| orders.get(j)).copied();
         let own_order = draft.own.as_ref().and_then(|v| v.continuity);
-        if patch && (draft.activated || draft.focused || patch_order != own_order) {
-            let selected = sels.first().map(|x| (*x).clone());
-            if d.patch_tag != selected {
-                d.patch_tag = selected;
-                host.request_repaint();
-            }
+        if patch && (draft.activated || draft.order_picked || patch_order != own_order) {
+            activated = sels.first().map(|x| (*x).clone());
+        } else if patch && draft.focused {
+            focused = sels.first().map(|x| (*x).clone());
         }
         if !patch && (draft.hovered || solidcraft_ui_registry::count_of(&format!("dialog:list:{}:hovered", draft.id)) == Some(1.0)) {
             hovered = sels.first().map(|x| (*x).clone());
@@ -377,6 +382,12 @@ fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody, i: usize) -> b
                 set(settings, i, &sels, continuity, draft.strength);
             }
         }
+    }
+    if let Some(edge) = activated.or(focused)
+        && d.patch_tag.as_ref().is_none_or(|tag| !crate::selection::same_item(tag, &edge))
+    {
+        d.patch_tag = Some(edge);
+        host.request_repaint();
     }
     // The row under the pointer lights its curve's first pick in the view, as an item row does.
     if hovered.is_some() || d.list_hover.as_ref().is_some_and(|(j, _)| *j == i) {
@@ -424,6 +435,7 @@ struct CurveDraft {
     hovered: bool,
     focused: bool,
     activated: bool,
+    order_picked: bool,
 }
 
 /// While a list of a network's curves is open, each curve's name as a tag at its middle in the
@@ -432,28 +444,37 @@ struct CurveDraft {
 pub(crate) fn draw_tags(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewport::Proj) {
     let Some(d) = app.dialog.as_ref() else { return };
     let s = &app.session;
-    if !d.listed.is_some_and(|i| lists_curves(&d.boundary_groups, s, &d.kind, &d.inputs, i)) {
+    let patch = matches!(&d.kind, Kind::Surface(Surf::Patch { .. }));
+    let listed_open = d.listed.is_some_and(|i| lists_curves(&d.boundary_groups, s, &d.kind, &d.inputs, i));
+    if !(listed_open || patch && d.patch_tag.is_some()) {
         return;
     }
     let t = Tokens::get();
     let font = egui::FontId::proportional(t.font_small);
     for i in 0..d.inputs.len().min(2) {
         let picks = items(&d.inputs, i);
-        let listed = if matches!(&d.kind, Kind::Surface(Surf::Patch { .. })) {
-            if i == 0 { patch_edges(&d.inputs) } else { Vec::new() }
-        } else {
-            curves(&d.boundary_groups, s, &d.inputs, i)
+        let mut listed = if patch { if i == 0 { patch_edges(&d.inputs) } else { Vec::new() } } else { curves(&d.boundary_groups, s, &d.inputs, i) };
+        let is_active = |c: &Listed| {
+            d.patch_tag.as_ref().is_some_and(|tag| c.picks.iter().filter_map(|k| picks.get(*k)).any(|pick| crate::selection::same_item(pick, tag)))
         };
+        if patch && d.patch_tag.is_some() {
+            // Draw the active label last when tags overlap on short edges.
+            listed.sort_by_key(is_active);
+        }
         for c in listed {
+            let active = is_active(&c);
+            if !listed_open && !active {
+                continue;
+            }
             let sels: Vec<&Sel> = c.picks.iter().filter_map(|k| picks.get(*k)).collect();
             let Some(at) = middle(s, &sels).and_then(|p| proj.to_screen(p)) else { continue };
-            let active = d.patch_tag.as_ref().is_some_and(|tag| sels.iter().any(|pick| crate::selection::same_item(pick, tag)));
             let face = if active { crate::ui_kit::type_face::bold(t.font_small) } else { font.clone() };
-            let galley = painter.layout_no_wrap(c.name.clone(), face, t.accent);
+            let (ink, fill) = if active { (t.on_accent, t.accent) } else { (t.accent, t.glyph_bg) };
+            let galley = painter.layout_no_wrap(c.name.clone(), face, ink);
             let rect = egui::Rect::from_center_size(at, galley.size() + egui::vec2(t.space_8, t.space_4));
-            painter.rect_filled(rect, t.radius_sm, t.glyph_bg);
+            painter.rect_filled(rect, t.radius_sm, fill);
             painter.rect_stroke(rect, t.radius_sm, egui::Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
-            painter.galley(rect.center() - galley.size() / 2.0, galley, t.accent);
+            painter.galley(rect.center() - galley.size() / 2.0, galley, ink);
             crate::scenario::publish_rect(&format!("viewport:curve_tag:{}", c.name), rect);
         }
     }

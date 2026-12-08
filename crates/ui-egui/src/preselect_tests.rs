@@ -4257,6 +4257,18 @@ fn a_primitive_without_a_pick_or_with_its_position_cleared_stays_at_the_origin()
 }
 
 #[test]
+fn patch_contour_pick_activates_its_viewport_tag() {
+    let mut app = boxed();
+    let rim_edge = edge(&app, Vec3::new(20.0, 0.0, 20.0));
+    let mut d = start(&mut app, vec![], "surface.patch");
+    d.active = 0;
+    d.pick(&app.session, rim_edge.clone());
+    assert!(d.patch_tag.as_ref().is_some_and(|tag| crate::selection::same_item(tag, &rim_edge)));
+    d.pick(&app.session, rim_edge);
+    assert!(d.patch_tag.is_none());
+}
+
+#[test]
 fn patch_dialog_takes_continuity_and_points_and_brings_them_back() {
     use solidcraft_engine::kernel::Continuity::{G0, G1};
 

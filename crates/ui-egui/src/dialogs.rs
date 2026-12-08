@@ -2968,6 +2968,13 @@ impl Dialog {
             }
         }
         inp.toggle(picked);
+        if self.active == 0 && matches!(self.kind, Kind::Surface(crate::dialogs_surface::Surf::Patch { .. })) && matches!(sel, Sel::Edge { .. }) {
+            if let Some(edge) = inp.items.iter().find(|edge| selection::same_item(edge, &sel)) {
+                self.patch_tag = Some(edge.clone());
+            } else if self.patch_tag.as_ref().is_some_and(|edge| selection::same_item(edge, &sel)) {
+                self.patch_tag = None;
+            }
+        }
         self.focus = true;
         // A measurement is between two items: a third pick starts over from the last one. With
         // the panel's spacing option on, picks add up instead, as far as one measurement takes.
