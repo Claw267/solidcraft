@@ -385,6 +385,28 @@ impl NetCurve for CurveChain<'_> {
         span_point(self.k, self.pieces.get(piece)?, interval, local)
     }
 
+    fn parameter_derivatives(&self, t: f64, above: bool) -> Option<(Vec3, Vec3)> {
+        let i = self
+            .starts
+            .partition_point(|s| *s / self.total < t || (above && *s / self.total == t))
+            .saturating_sub(1);
+        let start = *self.starts.get(i)?;
+        let end = self.starts.get(i + 1).copied().unwrap_or(self.total);
+        if end <= start {
+            return None;
+        }
+        let &(piece, [a, z]) = self.spans.get(i)?;
+        let PieceCurve::Kernel(curve) = &self.pieces.get(piece)?.curve else {
+            return None;
+        };
+        let local = ((t * self.total - start) / (end - start)).clamp(0.0, 1.0);
+        let scale = (z - a) * self.total / (end - start);
+        let ds = curve
+            .evaluate(self.k, a + (z - a) * local, 2, above == (z > a), true)
+            .ok()?;
+        Some((*ds.get(1)? * scale, *ds.get(2)? * (scale * scale)))
+    }
+
     fn sharpest_joint(&self) -> Option<(Vec3, f64)> {
         self.sharpest
     }

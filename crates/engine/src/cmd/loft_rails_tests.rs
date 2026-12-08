@@ -530,12 +530,43 @@ fn a_surface_loft_follows_a_rail_with_g1_or_g2_at_a_sheet_edge() {
                 "sections": [{"body": "Support", "edges": [[5, 0, 10]]}, {"sketch": "Middle", "curves": ["section"]}, {"body": "FarSupport", "edges": [[5, 0, 40]]}],
                 "rails": [{"sketch": "Guide", "curves": ["rail"]}],
                 "continuity": [order, order],
+                "crown": [-0.5, 0.0],
                 "body_name": name
             }),
         );
         let area = measure(&s, name).area;
         assert!((area - 300.0).abs() < 1e-4, "{order}: {area}");
     }
+}
+
+/// A straight guide leans out of the support plane. Adaptation keeps its ends and makes
+/// its first two derivatives agree with the plane, while leaving its sketch in the design.
+#[test]
+fn guided_g2_loft_can_adapt_a_copy_of_its_guide() {
+    let mut s = Session::default();
+    for (name, origin) in [("Base", [0, 0, 0]), ("High", [0, 3, 40])] {
+        run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": origin, "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["section"]}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    run(&mut s, "surface.extrude", json!({"sketch": "Base", "curves": ["section"], "distance": 10, "body_name": "Support"}));
+    run(&mut s, "sketch.create", json!({"name": "Guide", "plane": {"origin": [10, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 10], [3, 40]], "ids": ["rail"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let guide_before = s.doc.find_feature("Guide").unwrap().kind.clone();
+    let mut params = json!({
+        "sections": [{"body": "Support", "edges": [[5, 0, 10]]}, {"sketch": "High", "curves": ["section"]}],
+        "rails": [{"sketch": "Guide", "curves": ["rail"]}],
+        "continuity": ["g2", "g0"],
+        "crown": [-0.5, 0.0],
+        "body_name": "Sheet"
+    });
+    let error = s.execute("surface.loft", &params).unwrap_err();
+    assert!(error.to_string().contains("must leave the face tangent"), "{error}");
+    params["adapt_guide"] = json!(true);
+    run(&mut s, "surface.loft", params);
+    assert_eq!(s.doc.find_feature("Guide").unwrap().kind, guide_before);
+    assert!(measure(&s, "Sheet").area >= 10.0 * 30.0);
 }
 
 /// A rail's pieces from other sketches are refused when they do not join the rest end to end,

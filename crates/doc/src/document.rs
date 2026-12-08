@@ -3364,6 +3364,9 @@ pub enum FeatureKind {
         /// Points a patch on edges passes through.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         points: Vec<Position>,
+        /// Sketch curves the patch is fitted through.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        rails: Vec<SweepRail>,
     },
     /// Surface bodies sewn along shared edges into the first one (a solid when they close).
     Stitch {
@@ -3530,6 +3533,9 @@ pub enum FeatureKind {
         /// How the rails reshape the sections between.
         #[serde(default, skip_serializing_if = "RailFit::is_scale")]
         rail_fit: RailFit,
+        /// Adapt a guide copy to the planar supports at its conditioned ends.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        adapt_guide: bool,
         /// The walls through planar sketch sections face the side Surface Extrude's would at the
         /// first section: out of the region closed sections bound, as a solid loft's faces do,
         /// and along an open section's direction crossed with its sketch normal. New surface
@@ -4322,6 +4328,9 @@ pub struct PatchContinuity {
 pub struct EdgeContinuity {
     pub edge: Position,
     pub g: Continuity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[walk(unitless = "Tangent strength")]
+    pub strength: Option<Expr>,
 }
 
 impl Default for PatchContinuity {

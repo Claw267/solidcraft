@@ -347,6 +347,13 @@ pub trait NetCurve {
     /// The point at `t`, or `None` where the curve cannot be evaluated.
     fn point(&mut self, t: f64) -> Option<Vec3>;
 
+    /// The first two analytic derivatives in the curve's parameter. At a joint,
+    /// `above` selects the piece on the side of increasing parameters.
+    /// Sources that expose points only leave this unimplemented.
+    fn parameter_derivatives(&self, _t: f64, _above: bool) -> Option<(Vec3, Vec3)> {
+        None
+    }
+
     /// A side collapsed to a point (a three-sided patch: the apex where two sides meet). Any
     /// other curve of no length is refused.
     fn is_point(&self) -> bool {
@@ -921,6 +928,15 @@ impl Piece {
             .eval(&self.ctrl, clamp_to(s, self.s[0], self.s[1]), 0)?;
         Ok(clamp_to(t, self.t[0], self.t[1]))
     }
+
+    /// The first two derivatives of the parameter map at `s`.
+    fn param_derivatives(&self, s: f64) -> Result<(f64, f64)> {
+        let s = clamp_to(s, self.s[0], self.s[1]);
+        Ok((
+            self.space.eval(&self.ctrl, s, 1)?,
+            self.space.eval(&self.ctrl, s, 2)?,
+        ))
+    }
 }
 
 impl<'a> Track<'a> {
@@ -1126,7 +1142,34 @@ impl<'a> Track<'a> {
         }
     }
 
-    /// The first two derivatives by `s` at `s`, by finite differences within one table cell,
+    /// Compose the source's analytic derivatives with the arc-length parameter map.
+    /// At a joint take the side inside the kept interval, including on a flipped track.
+    fn analytic_ders(&self, s: f64, lo: f64) -> Step<Option<(Vec3, Vec3)>> {
+        let (s, above, sign) = if self.flipped {
+            (1.0 - s, s > lo, -1.0)
+        } else {
+            (s, s <= lo, 1.0)
+        };
+        let s = s.clamp(0.0, 1.0);
+        let index = self
+            .pieces
+            .partition_point(|p| p.s[1] < s || (above && p.s[1] == s))
+            .min(self.pieces.len().saturating_sub(1));
+        let Some(piece) = self.pieces.get(index) else {
+            return Ok(None);
+        };
+        let t = piece.param(s)?;
+        let Some((c1, c2)) = self.curve.parameter_derivatives(t, above) else {
+            return Ok(None);
+        };
+        let (dt, ddt) = piece.param_derivatives(s)?;
+        let d1 = c1 * (dt * sign);
+        let d2 = c2 * (dt * dt) + c1 * ddt;
+        Ok((finite(d1) && finite(d2)).then_some((d1, d2)))
+    }
+
+    /// The first two derivatives by `s` at `s`. For point-only sources, take finite differences
+    /// within one table cell,
     /// read only from `[lo, hi]`, the part of the curve its placement keeps: one-sided near
     /// either end of it. A curve that runs on past its first or last crossing may turn there
     /// (a corner of a sketch), and a central difference would average the piece outside with
@@ -1135,6 +1178,9 @@ impl<'a> Track<'a> {
     /// inside: from `s < lo + 2h` the forward one reaches `s + 3h < lo + 5h <= hi`, and the
     /// backward one likewise.
     fn ders(&mut self, s: f64, [lo, hi]: [f64; 2]) -> Step<(Vec3, Vec3)> {
+        if let Some(ders) = self.analytic_ders(s, lo)? {
+            return Ok(ders);
+        }
         let span = hi - lo;
         let h = if span > 0.0 {
             self.step.min(span / 5.0)
@@ -7269,6 +7315,51 @@ mod tests {
             },
         );
         assert!(bad_tol.is_err());
+    }
+
+    #[test]
+    fn exact_chain_derivatives_at_a_tightly_curved_g2_end() {
+        use sources::{CurveChain, Measure, Piece};
+
+        let kernel = Kernel::default();
+        // This Bézier has z(t) = 2 t³(1 − t)³. Both end derivatives of z
+        // through order two vanish, including at the join to the line.
+        let hump = crate::eval::Curve::Spline {
+            knots: [vec![0.0; 7], vec![1.0; 7]].concat(),
+            points: (0..=6)
+                .map(|i| [10.0, f64::from(i) * 0.2, if i == 3 { 0.1 } else { 0.0 }])
+                .collect(),
+        };
+        let straight = crate::eval::Curve::Line {
+            start: [10.0, 1.2, 0.0],
+            end: [10.0, 30.0, 0.0],
+        };
+        let pieces = [hump, straight]
+            .iter()
+            .map(|c| Piece::of_record(&kernel, c, [0.0, 1.0]).unwrap().unwrap())
+            .collect();
+        let chain = CurveChain::new(&kernel, pieces, Measure::Exact, true)
+            .unwrap()
+            .unwrap();
+        let mut track = Track::new(
+            CurveId {
+                family: Family::V,
+                index: 0,
+            },
+            NetworkCurve {
+                curve: Box::new(chain),
+                condition: None,
+            },
+        )
+        .unwrap();
+        for (s, flipped) in [(0.0, false), (1.0, true)] {
+            track.flipped = flipped;
+            let (d1, d2) = track.ders(s, [0.0, 1.0]).unwrap();
+            assert!(d1.y.abs() > 0.0);
+            assert_eq!(d1.y.is_sign_negative(), flipped);
+            assert!(d1.z.abs() < 1e-12, "{d1:?}");
+            assert!(d2.z.abs() < 1e-12, "{d2:?}");
+        }
     }
 
     /// The G2 check does not depend on the tangent strength (#24168 review). A Coons patch whose

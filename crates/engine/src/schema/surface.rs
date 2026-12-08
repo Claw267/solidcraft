@@ -928,6 +928,9 @@ pub struct SurfaceLoftParams {
     /// How the rails reshape the sections. Default: scale. Used only with `rails`.
     #[serde(default)]
     pub rail_fit: Option<RailFitParam>,
+    /// Adapt the guide copy at planar G1/G2 ends. Default: false.
+    #[serde(default)]
+    pub adapt_guide: Option<bool>,
     /// Through planar sketch sections, the walls face out of the region closed sections bound,
     /// as `solid.loft`'s faces do, and along an open section's direction crossed with its sketch
     /// normal, as `surface.extrude`'s. Default: true. False keeps each wall along its skinned
@@ -973,7 +976,15 @@ fn patch_continuity_edges(list: &Value) -> Result<(), String> {
         if e.get("edge").and_then(params::vec3).is_none() {
             return Err(whole("a `continuity` entry's `edge` must be a point [x,y,z]"));
         }
-        params::continuity(PATCH, e.get("g"), "a patch's continuity", Construction::Patch).map_err(|e| whole(message(e)))?;
+        let g = params::continuity(PATCH, e.get("g"), "a patch's continuity", Construction::Patch).map_err(|e| whole(message(e)))?;
+        if let Some(strength) = e.get("strength") {
+            if g == solidcraft_kernel::Continuity::G0 {
+                return Err(whole("edge strength requires G1 or higher continuity"));
+            }
+            if params::expr(e, "strength").is_none() {
+                return Err(whole(format!("edge strength {}", params::expr_problem(Some(strength)))));
+            }
+        }
     }
     Ok(())
 }
@@ -1011,7 +1022,7 @@ fn patch_continuity_schema(generator: &mut SchemaGenerator) -> Schema {
     let word = patch_word();
     let entry = json!({
         "type": "object",
-        "properties": {"edge": point_schema(generator), "g": word},
+        "properties": {"edge": point_schema(generator), "g": word, "strength": {"type": ["string", "number"], "description": "Cross-boundary tangent scale, 1 by default, for G1 and above."}},
         "required": ["edge", "g"],
         "additionalProperties": false
     });
@@ -1116,6 +1127,29 @@ fn patch_profiles_3d_schema(_: &mut SchemaGenerator) -> Schema {
     })
 }
 
+fn patch_rails<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    let v = Value::deserialize(d)?;
+    if let Some(problem) = guide_rails_problem(&v, Some("patch"), false) {
+        return Err(D::Error::custom(problem));
+    }
+    Ok(Some(v))
+}
+
+fn patch_rails_schema(generator: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "type": "array",
+        "minItems": 1,
+        "maxItems": 2,
+        "description": "Internal guide curves on an edge-bounded patch, one chain of sketch curves per guide.",
+        "items": {
+            "type": "object",
+            "properties": {"sketch": generator.subschema_for::<SketchRef>(), "curves": super::types::rail_curves_schema()},
+            "required": ["sketch", "curves"],
+            "additionalProperties": false
+        }
+    })
+}
+
 /// A planar face on a sketch's regions or on its planar 3D-sketch loops, or one face on a closed
 /// loop of a body's edges. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1146,6 +1180,10 @@ pub struct PatchParams {
     #[serde(default, deserialize_with = "patch_points", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "patch_points_schema")]
     pub points: Option<FacePoints>,
+    /// Interior sketch curves the patch follows, for a patch on an edge loop.
+    #[serde(default, deserialize_with = "patch_rails")]
+    #[schemars(schema_with = "patch_rails_schema")]
+    pub rails: Option<Value>,
     #[serde(default, deserialize_with = "patch_crown", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "patch_crown_schema")]
     pub crown: Option<f64>,
@@ -1170,7 +1208,7 @@ pub struct PatchResult {
 fn patch_continuity_reply_schema(generator: &mut SchemaGenerator) -> Schema {
     let entry = json!({
         "type": "object",
-        "properties": {"edge": point_schema(generator), "g": patch_word()},
+        "properties": {"edge": point_schema(generator), "g": patch_word(), "strength": {"type": "string"}},
         "required": ["edge", "g"]
     });
     json_schema!({

@@ -143,6 +143,8 @@ pub struct PatchSpec {
     pub continuity: Continuity,
     /// Edges met otherwise: a point on the edge and its continuity.
     pub edges: Vec<(Vec3, Continuity)>,
+    /// Scales of the cross-boundary tangent, keyed by a pick on the edge. Default 1.
+    pub strengths: Vec<(Vec3, f64)>,
     /// Points the patch passes through.
     pub points: Vec<Vec3>,
     /// How full the patch's middle is, `crown` times the loop's size (−0.9…3): the bump of
@@ -154,14 +156,17 @@ pub struct PatchSpec {
 
 impl Default for PatchSpec {
     fn default() -> PatchSpec {
-        PatchSpec { continuity: Continuity::G0, edges: Vec::new(), points: Vec::new(), crown: 0.0 }
+        PatchSpec { continuity: Continuity::G0, edges: Vec::new(), strengths: Vec::new(), points: Vec::new(), crown: 0.0 }
     }
 }
 
 impl PatchSpec {
     /// Whether this is the plain patch of [`patch_edges_crowned`]: G0 everywhere, no points.
     pub fn is_plain(&self) -> bool {
-        self.continuity == Continuity::G0 && self.edges.iter().all(|(_, g)| *g == Continuity::G0) && self.points.is_empty()
+        self.continuity == Continuity::G0
+            && self.edges.iter().all(|(_, g)| *g == Continuity::G0)
+            && self.strengths.is_empty()
+            && self.points.is_empty()
     }
 }
 
@@ -199,13 +204,11 @@ pub fn patch_edges_with(body: &Body, at: &[Vec3], spec: &PatchSpec) -> Result<Bo
 /// [`patch_edges_with`] on a loop whose picks may lie on several surfaces (each surface of a ring
 /// made by separate blends, #23659). `bodies[0]` is the body the patch names; the others are the
 /// surfaces a pick may also lie on. When some pick lies on an edge of another surface and not of
-/// the first, those surfaces and the first are sewn together (tolerance 0) and the loop is filled
-/// on that; otherwise, or with per-edge continuity (whose edges are the first body's), on the first.
+/// the first, those surfaces and the first are sewn together (tolerance 0) for the fill. The
+/// contour and per-edge continuity picks are both resolved on the resulting body.
 pub fn patch_edges_across(bodies: &[&Body], at: &[Vec3], spec: &PatchSpec) -> Result<Body> {
     let first = *bodies.first().ok_or_else(|| KernelError::Invalid("a patch needs a body".into()))?;
-    if spec.edges.is_empty()
-        && let Some(owners) = loop_owners(bodies, at)
-    {
+    if let Some(owners) = loop_owners(bodies, at) {
         let parts: Vec<&Body> = owners.iter().filter_map(|k| bodies.get(*k).copied()).collect();
         let joined = crate::surfaces::stitch(&parts, 0.0)?;
         return patch_edges_with(&joined, at, spec);
@@ -281,7 +284,76 @@ pub fn patch_edges_report(body: &Body, at: &[Vec3], spec: &PatchSpec) -> Result<
     if spec.crown != 0.0 && orders.iter().all(|g| *g == Continuity::G0) {
         return Err(KernelError::Invalid("not supported yet: a crown on a patch through points with no g1 or higher edge".into()));
     }
-    general_fill(body, &record, &chain, &orders, &spec.points, spec.crown)
+    let mut strengths = vec![1.0; chain.len()];
+    if spec.strengths.len() > spec.edges.len() {
+        return Err(KernelError::Invalid("each edge strength needs a continuity setting".into()));
+    }
+    for (p, strength) in &spec.strengths {
+        if !p.is_finite() || !(crate::MIN_TANGENT_STRENGTH..=crate::MAX_TANGENT_STRENGTH).contains(strength) {
+            return Err(KernelError::Invalid(format!(
+                "patch edge strength must be between {} and {}",
+                crate::MIN_TANGENT_STRENGTH,
+                crate::MAX_TANGENT_STRENGTH
+            )));
+        }
+        let edge = nearest_edge(&record, *p, pick_reach(body)).and_then(|e| chain.iter().position(|c| c.0 == e));
+        let k = edge
+            .filter(|&k| orders[k] != Continuity::G0)
+            .ok_or_else(|| KernelError::Invalid("patch edge strength needs G1 or higher on an edge of the loop".into()))?;
+        strengths[k] = *strength;
+    }
+    general_fill(body, &record, &chain, &orders, &strengths, spec)
+}
+
+/// Fit guide curve stations through the patch, refining where the trimmed face misses a station.
+pub fn patch_with_guides(bodies: &[&Body], at: &[Vec3], spec: &PatchSpec, guides: &[crate::PointPath]) -> Result<Body> {
+    let first = bodies.first().ok_or_else(|| KernelError::Invalid("a patch needs a body".into()))?;
+    let tolerance = (face_tolerance(first) * 4.0).max(0.001);
+    let mut fitted = spec.clone();
+    if !(1..=2).contains(&guides.len()) {
+        return Err(KernelError::Invalid("a patch takes one or two internal guides".into()));
+    }
+    let guides = guides.iter().map(crate::PointPath::patch_stations).collect::<Result<Vec<_>>>()?;
+    let stations: Vec<_> = guides.iter().flatten().copied().collect();
+    let mut surface = patch_edges_across(bodies, at, &fitted);
+    let mut batch = 1;
+    loop {
+        let missing: Vec<_> = match &surface {
+            Ok(patch) => {
+                let covered = crate::trimmed_guides(patch, &stations, tolerance)?;
+                stations.iter().zip(covered).filter_map(|(&p, seen)| (!seen).then_some(p)).collect()
+            }
+            // Begin with one control point per guide if there is no unguided fill.
+            Err(_) if fitted.points.len() == spec.points.len() => guides.iter().filter_map(|guide| guide.get(guide.len() / 2).copied()).collect(),
+            Err(_) => return surface,
+        };
+        if missing.is_empty() {
+            return surface;
+        }
+        let before = fitted.points.len();
+        let stride = missing.len().div_ceil(batch);
+        for &p in missing.iter().skip(stride / 2).step_by(stride) {
+            if fitted.points.len() < MAX_FILL_POINTS && !fitted.points.contains(&p) {
+                fitted.points.push(p);
+            }
+        }
+        if fitted.points.len() == before {
+            return Err(KernelError::Invalid(format!("the patch misses the internal guide by more than {tolerance:.4} mm")));
+        }
+        surface = patch_edges_across(bodies, at, &fitted);
+        // Keep the accepted constraint points and try the middle of the missed
+        // interval alone if the more ambitious fit folded.
+        if surface.is_err() && fitted.points.len() > before + 1 {
+            fitted.points.truncate(before);
+            let point = missing[missing.len() / 2];
+            if fitted.points.contains(&point) {
+                return surface;
+            }
+            fitted.points.push(point);
+            surface = patch_edges_across(bodies, at, &fitted);
+        }
+        batch = (batch * 2).min(4);
+    }
 }
 
 /// The general fill of the loop `chain` of the record's edges, edge `k` meeting the face beside it
@@ -291,8 +363,8 @@ fn general_fill(
     record: &b::Brep,
     chain: &[(usize, bool)],
     orders: &[Continuity],
-    points: &[Vec3],
-    crown: f64,
+    strengths: &[f64],
+    spec: &PatchSpec,
 ) -> Result<(Body, PatchReport)> {
     if !(1..=solidcraft_geom::fill_iso::MAX_ISO_EDGES).contains(&chain.len()) {
         return Err(KernelError::Invalid(format!(
@@ -305,9 +377,12 @@ fn general_fill(
     let edges: Vec<IsoEdge> = pieces.iter().map(|p| iso_edge(record, p)).collect::<Result<_>>()?;
     let size = body.size().max(solidcraft_geom::LINEAR_TOL);
     let mut beside: Vec<Option<Beside>> = Vec::with_capacity(pieces.len());
+    let mut scales = Vec::with_capacity(pieces.len());
     for p in &pieces {
-        let order = chain.iter().position(|&(e, _)| e == p.edge).and_then(|k| orders.get(k)).copied().unwrap_or(Continuity::G0);
+        let k = chain.iter().position(|&(e, _)| e == p.edge);
+        let order = k.and_then(|k| orders.get(k)).copied().unwrap_or(Continuity::G0);
         beside.push(if order == Continuity::G0 { None } else { Some(Beside::new(record, p.edge, p.forward, order, size)?) });
+        scales.push(k.and_then(|k| strengths.get(k)).copied().unwrap_or(1.0));
     }
     let mut across = |k: usize, ts: &[f64]| -> std::result::Result<Vec<Option<Across>>, String> {
         match beside.get(k) {
@@ -316,8 +391,14 @@ fn general_fill(
             Some(Some(side)) => ts.iter().map(|t| side.across(record, *t).map_err(|e| e.to_string())).collect(),
         }
     };
-    let spec =
-        IsoSpec { tol: face_tolerance(body), angle_tol: PATCH_ANGLE_TOL_DEG.to_radians(), crown, corner_turn: CORNER_TURN_DEG.to_radians(), points };
+    let spec = IsoSpec {
+        tol: face_tolerance(body),
+        angle_tol: PATCH_ANGLE_TOL_DEG.to_radians(),
+        crown: spec.crown,
+        corner_turn: CORNER_TURN_DEG.to_radians(),
+        points: &spec.points,
+        strengths: &scales,
+    };
     let fill = solidcraft_geom::fill_iso::iso_fill(&edges, &mut across, &spec).map_err(spline_error)?;
     let made = quilt_body(body, record, &pieces, &fill, face_tolerance(body))?;
     let a = fill.achieved;
@@ -674,7 +755,7 @@ pub(crate) fn patch_loop(body: &Body, at: &[Vec3], crown: f64) -> Result<Body> {
                 // height field's bump.
                 Err(SplineError::Unsupported(_)) if crown == 0.0 => {
                     let orders = vec![Continuity::G0; chain.len()];
-                    return general_fill(body, &record, &chain, &orders, &[], 0.0).map(|(b, _)| b);
+                    return general_fill(body, &record, &chain, &orders, &[], &PatchSpec::default()).map(|(b, _)| b);
                 }
                 Err(e) => return Err(spline_error(e)),
             };
@@ -1848,6 +1929,9 @@ mod tests {
         square(&super::patch_edges_across(&[&second, &first], &moved, &spec).unwrap());
         let on = [Vec3::new(5.0, 0.0, 5.0), Vec3::new(10.0, 5.0, 5.0), Vec3::new(5.0, 10.0, 5.0), Vec3::new(0.0, 5.0, 5.0)];
         square(&super::patch_edges_across(&[&first, &second], &on, &spec).unwrap());
+        // An explicit override on the second wall must still use the full loop.
+        let per_edge = super::PatchSpec { edges: vec![(on[2], super::Continuity::G0)], ..spec.clone() };
+        square(&super::patch_edges_across(&[&first, &second], &on, &per_edge).unwrap());
         // Past the reach of both walls: no edge there.
         let far = [Vec3::new(5.0, 1.0, 5.0), moved[1], moved[2], moved[3]];
         let e = super::patch_edges_across(&[&first, &second], &far, &spec).unwrap_err();

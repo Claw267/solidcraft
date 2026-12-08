@@ -16,6 +16,7 @@ test-support = []
 profile = []
 
 [dependencies]
+faer = { version = "0.24.4", default-features = false, features = ["sparse-linalg"] }
 # The plain data of a failure (its kinds and responses), shared with the crates above the kernel.
 solidcore-failure = { version = "0.1.0", path = "../solidcore-failure" }
 serde = { version = "1", features = ["derive"] }

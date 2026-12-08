@@ -952,6 +952,8 @@ pub struct Dialog {
     /// The listed item (and its input) whose row is under the pointer: the view lights it as a
     /// hover (`viewport::list_hover`).
     pub(crate) list_hover: Option<(usize, Sel)>,
+    /// Patch contour pick whose viewport tag is emphasised.
+    pub(crate) patch_tag: Option<Sel>,
     /// Shell feedback is derived from the picks, never saved as additional face references.
     shell_chain: std::cell::RefCell<Option<ShellChain>>,
     /// The edges an Along Path's Tangent chain runs along, lit with its pick and never sent.
@@ -1361,6 +1363,7 @@ impl Dialog {
             pattern_marker_owner: std::sync::Arc::new(()),
             listed: None,
             list_hover: None,
+            patch_tag: None,
             shell_chain: Default::default(),
             path_chain: Default::default(),
             pick_listing: Default::default(),

@@ -87,6 +87,7 @@ pub enum Element<'a> {
         icon: &'a str,
         expanded: bool,
         hovered: Option<&'a mut bool>,
+        activated: Option<&'a mut bool>,
         children: Vec<Field<'a>>,
         delete: Option<CardDelete<'a>>,
     },
@@ -206,13 +207,21 @@ impl<'a> Field<'a> {
     /// Keep all options and actions belonging to one selected reference in a single card.
     /// Use the reference identity for the ID. The display label may be numbered or translated.
     pub fn reference_card(id: &'a str, label: &'a str, icon: &'a str, expanded: bool, children: Vec<Self>) -> Self {
-        Self::new(id, Element::ReferenceCard { label, icon, expanded, children, hovered: None, delete: None })
+        Self::new(id, Element::ReferenceCard { label, icon, expanded, children, hovered: None, activated: None, delete: None })
     }
 
     /// Report heading hover when a card can highlight related viewport geometry.
     pub fn with_card_hover(mut self, output: &'a mut bool) -> Self {
         if let Element::ReferenceCard { hovered, .. } = &mut self.element {
             *hovered = Some(output);
+        }
+        self
+    }
+
+    /// Report activation of this card's header.
+    pub fn with_card_activation(mut self, output: &'a mut bool) -> Self {
+        if let Element::ReferenceCard { activated, .. } = &mut self.element {
+            *activated = Some(output);
         }
         self
     }

@@ -236,7 +236,7 @@ fn show(
             }
             kit::section_with_key(ui, host_id, label, expanded, |ui| render_fields(ui, children, scoped)).unwrap_or(false)
         }
-        Element::ReferenceCard { label, icon, expanded, hovered, children, delete } => {
+        Element::ReferenceCard { label, icon, expanded, hovered, activated, children, delete } => {
             let delete_target = delete.as_ref().map(|action| action.target);
             let enter = kit::card_section_with_trailing(
                 ui,
@@ -244,9 +244,12 @@ fn show(
                 label,
                 expanded,
                 (Some(icon), delete.map(|action| kit::CardDelete { tooltip: action.tooltip, target: action.target, clicked: action.clicked })),
-                |over| {
+                |over, clicked| {
                     if let Some(hovered) = hovered {
                         *hovered = over;
+                    }
+                    if let Some(activated) = activated {
+                        *activated = clicked;
                     }
                 },
                 |ui| render_fields(ui, children, scoped),

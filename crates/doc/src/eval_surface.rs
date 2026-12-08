@@ -119,7 +119,7 @@ pub(super) fn eval_refined_weld(
 
 pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelState, warning: &mut Option<String>) -> Result<()> {
     match &f.kind {
-        FeatureKind::Patch { sketch, profiles, profiles_3d, body, edges, crown, continuity, points } => {
+        FeatureKind::Patch { sketch, profiles, profiles_3d, body, edges, crown, continuity, points, rails } => {
             let mut made = Vec::new();
             if let Some(sk) = sketch {
                 let ss = super::require_sketch(doc, st, sk.0, "sketch")?;
@@ -145,6 +145,12 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 let spec = kernel::PatchSpec {
                     continuity: continuity.all,
                     edges: continuity.edges.iter().map(|e| (e.edge.0, e.g)).collect(),
+                    strengths: continuity
+                        .edges
+                        .iter()
+                        .filter_map(|e| e.strength.as_ref().map(|v| (e.edge.0, v)))
+                        .map(|(p, v)| Ok((p, val(vals, v, Kind::Unitless)?)))
+                        .collect::<Result<_>>()?,
                     points: crate::plain(points),
                     crown: *crown,
                 };
@@ -152,7 +158,24 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 // the ones they lie on to the named body for the fill.
                 let others = st.bodies.iter().enumerate().filter(|(k, o)| *k != i && o.body.is_surface()).map(|(_, o)| &o.body);
                 let bodies: Vec<&kernel::Body> = std::iter::once(&b.body).chain(others).collect();
-                made.push(kernel::patch_edges_across(&bodies, &crate::plain(edges), &spec)?);
+                let picks = crate::plain(edges);
+                if rails.is_empty() {
+                    made.push(kernel::patch_edges_across(&bodies, &picks, &spec)?);
+                } else {
+                    if rails.len() > 2 {
+                        return Err(DocError::Invalid("a patch takes at most two internal guides".into()));
+                    }
+                    let paths = super::rail_curves(doc, st, rails, f.component)?;
+                    let start = picks.first().copied().unwrap_or_default();
+                    let guides = paths
+                        .iter()
+                        .map(|curves| match path_points(curves, start)? {
+                            Some(path) => Ok(path),
+                            None => Ok(kernel::PointPath { pieces: vec![kernel::PathPiece::Segs(super::path_segments_at(curves, start, None)?)] }),
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    made.push(kernel::patch_with_guides(&bodies, &picks, &spec, &guides)?);
+                }
             }
             if made.is_empty() {
                 return Err(DocError::Invalid("a patch needs a sketch region, a 3D sketch loop, or a loop of edges".into()));
@@ -849,7 +872,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             stays_a_surface(st, *stays_surface);
             Ok(())
         }
-        FeatureKind::SurfaceLoft { sections, continuity, crown, rails, rail_fit, faced, stays_surface, connectors, leave } => {
+        FeatureKind::SurfaceLoft { sections, continuity, crown, rails, rail_fit, adapt_guide, faced, stays_surface, connectors, leave } => {
             use kernel::Continuity::{G0, G1};
             let in_space = sections.iter().any(|s| section_in_space(st, s));
             let sketch_only = sections.iter().all(|s| s.body.is_none());
@@ -887,10 +910,10 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 _ => None,
             };
             if !at_g0 && !rails.is_empty() {
-                if !rail_fit.is_scale() || *crown != [0.0, 0.0] {
-                    return Err(DocError::Invalid("a guided G1/G2 surface loft needs Scale guide fit and zero end crown".into()));
+                if !rail_fit.is_scale() {
+                    return Err(DocError::Invalid("a guided G1/G2 surface loft needs Scale guide fit".into()));
                 }
-                let body = guided_continuity_loft(doc, st, f, sections, *continuity, rails)?;
+                let body = guided_continuity_loft(doc, st, f, sections, *continuity, *crown, rails, *adapt_guide)?;
                 push_sheet(st, f, numbered(body));
                 stays_a_surface(st, *stays_surface);
                 return Ok(());
@@ -1824,8 +1847,39 @@ fn guided_continuity_loft(
     f: &Feature,
     sections: &[SheetSection],
     continuity: [kernel::Continuity; 2],
+    crown: [f64; 2],
     rails: &[crate::SweepRail],
+    adapt_guide: bool,
 ) -> Result<kernel::Body> {
+    let (resolved, path) = guided_loft_inputs(doc, st, f, sections, continuity, crown, rails, adapt_guide)?;
+    let guide = kernel::BoundaryCurve {
+        label: "Guide".into(),
+        source: kernel::CurveSource::ExactPath(&path),
+        continuity: kernel::Continuity::G0,
+        strength: 1.0,
+    };
+    Ok(kernel::boundary_surface(&network_curves(&resolved), &[guide])?)
+}
+
+/// Display points of the exact adapted rail, resolved from the state before the loft.
+pub fn adapted_loft_guide(doc: &Document, st: &ModelState, f: &Feature) -> Result<Option<Vec<Vec3>>> {
+    let FeatureKind::SurfaceLoft { sections, continuity, crown, rails, adapt_guide: true, .. } = &f.kind else {
+        return Ok(None);
+    };
+    let (_, path) = guided_loft_inputs(doc, st, f, sections, *continuity, *crown, rails, true)?;
+    Ok(Some(path.points()))
+}
+
+fn guided_loft_inputs(
+    doc: &Document,
+    st: &ModelState,
+    f: &Feature,
+    sections: &[SheetSection],
+    continuity: [kernel::Continuity; 2],
+    crown: [f64; 2],
+    rails: &[crate::SweepRail],
+    adapt_guide: bool,
+) -> Result<(Vec<Resolved>, kernel::PointPath)> {
     use kernel::Continuity::{G0, G1, G2};
     let mut resolved = Vec::with_capacity(sections.len());
     for (index, section) in sections.iter().enumerate() {
@@ -1860,7 +1914,18 @@ fn guided_continuity_loft(
                 NetSource::Sketch(ss.plane, chain)
             }
         };
-        resolved.push((label, source, order, 1.0));
+        // The network scales its first derivative by strength and its normal second
+        // derivative by strength squared, preserving the selected continuity.
+        let strength = match order {
+            G0 => 1.0,
+            _ if index == 0 => 1.0 + crown[0],
+            _ => 1.0 + crown[1],
+        };
+        if !strength.is_finite() || !(kernel::MIN_TANGENT_STRENGTH - f64::EPSILON..=kernel::MAX_TANGENT_STRENGTH).contains(&strength) {
+            return Err(DocError::Invalid(format!("{label}: guided loft bulge must be between -0.9 and 2")));
+        }
+        let strength = strength.max(kernel::MIN_TANGENT_STRENGTH);
+        resolved.push((label, source, order, strength));
     }
     let rails = super::rail_curves(doc, st, rails, f.component)?;
     // Multiple crossing curves bound a network and can trim the section ends. The loft
@@ -1873,8 +1938,8 @@ fn guided_continuity_loft(
         Some(path) => path,
         None => kernel::PointPath { pieces: vec![kernel::PathPiece::Segs(super::path_segments_at(curves, start, None)?)] },
     };
-    let guide = kernel::BoundaryCurve { label: "Guide".into(), source: kernel::CurveSource::ExactPath(&path), continuity: G0, strength: 1.0 };
-    Ok(kernel::boundary_surface(&network_curves(&resolved), &[guide])?)
+    let path = if adapt_guide { kernel::adapt_boundary_guide(&path, &network_curves(&resolved))? } else { path };
+    Ok((resolved, path))
 }
 
 /// A multi-section blend: every section as frames, the body ones read off the face their edge

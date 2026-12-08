@@ -4258,6 +4258,8 @@ fn a_primitive_without_a_pick_or_with_its_position_cleared_stays_at_the_origin()
 
 #[test]
 fn patch_dialog_takes_continuity_and_points_and_brings_them_back() {
+    use solidcraft_engine::kernel::Continuity::{G0, G1};
+
     // A tube with its top face taken off: the rim's edges, G1, through a point above it.
     let mut app = app_with(json!([
         {"command": "solid.cylinder", "params": {"radius": 10, "height": 30, "body_name": "Tube"}},
@@ -4277,7 +4279,7 @@ fn patch_dialog_takes_continuity_and_points_and_brings_them_back() {
     let mut d = start(&mut app, vec![], "surface.patch");
     d.inputs[0].items = rim;
     d.inputs[1].items = vec![Sel::Vertex { body: "Tube".into(), point: Vec3::new(0.0, 0.0, 36.0) }];
-    if let Kind::Surface(crate::dialogs_surface::Surf::Patch { continuity }) = &mut d.kind {
+    if let Kind::Surface(crate::dialogs_surface::Surf::Patch { continuity, .. }) = &mut d.kind {
         *continuity = solidcraft_engine::kernel::Continuity::G1;
     }
     let (id, p) = apply_commands(&app, &d).unwrap().remove(0);
@@ -4287,15 +4289,34 @@ fn patch_dialog_takes_continuity_and_points_and_brings_them_back() {
     let mut snapped = d.clone();
     snapped.inputs[1].items = vec![Sel::Vertex { body: String::new(), point: Vec3::new(0.0, 0.0, 36.0) }];
     assert_eq!(apply_commands(&app, &snapped).unwrap()[0].1["points"], json!([[0.0, 0.0, 36.0]]));
+    let rim_edge = d.inputs[0].items[0].clone();
+    let Kind::Surface(crate::dialogs_surface::Surf::Patch { edges, .. }) = &mut d.kind else { panic!("expected Patch") };
+    crate::boundary_curves::set(edges, 0, &[&rim_edge], Some(G1), "0.5".into());
+    let (_, p) = apply_commands(&app, &d).unwrap().remove(0);
+    assert_eq!(p["continuity"]["all"], "g1");
+    assert_eq!(p["continuity"]["edges"], json!([{"edge": p["edges"][0], "g": "g1", "strength": "0.5"}]));
     app.session.execute(&id, &p).unwrap();
     let top = app.session.model.state().bodies.last().unwrap().mesh().bounds().max.z;
     assert!(top > 35.9, "the cap reaches the point: {top}");
     // Edit Feature: G1 again, and the point (on no face) kept as it was.
     let fid = app.session.doc.features.last().unwrap().id;
-    let back = crate::dialogs::for_feature(&app, fid, None).unwrap();
-    assert!(matches!(back.kind, Kind::Surface(crate::dialogs_surface::Surf::Patch { continuity: solidcraft_engine::kernel::Continuity::G1 })));
+    let mut back = crate::dialogs::for_feature(&app, fid, None).unwrap();
+    let restored_pick = back.inputs[0].items[0].clone();
+    let Kind::Surface(crate::dialogs_surface::Surf::Patch { continuity, edges }) = &mut back.kind else { panic!("expected Patch") };
+    assert_eq!((*continuity, crate::boundary_curves::edge_order(edges, 0, &restored_pick)), (G1, Some(G1)));
+    *continuity = G0;
     let (_, p) = apply_commands(&app, &back).unwrap().remove(0);
-    assert_eq!((&p["params"]["continuity"], &p["params"]["points"]), (&json!("g1"), &json!([[0.0, 0.0, 36.0]])), "{p}");
+    assert_eq!(p["params"]["continuity"]["all"], "g0");
+    assert_eq!(p["params"]["continuity"]["edges"][0]["g"], "g1");
+    assert_eq!(p["params"]["continuity"]["edges"][0]["strength"], "0.5");
+    assert_eq!(p["params"]["points"], json!([[0.0, 0.0, 36.0]]));
+    let Kind::Surface(crate::dialogs_surface::Surf::Patch { continuity, edges }) = &mut back.kind else { panic!("expected Patch") };
+    *continuity = G1;
+    crate::boundary_curves::set(edges, 0, &[&restored_pick], Some(G0), String::new());
+    assert_eq!(apply_commands(&app, &back).unwrap()[0].1["params"]["continuity"]["edges"][0]["g"], "g0");
+    let Kind::Surface(crate::dialogs_surface::Surf::Patch { edges, .. }) = &mut back.kind else { panic!("expected Patch") };
+    crate::boundary_curves::set(edges, 0, &[&restored_pick], None, String::new());
+    assert_eq!(apply_commands(&app, &back).unwrap()[0].1["params"]["continuity"], "g1");
 }
 
 #[test]
@@ -4311,7 +4332,9 @@ fn patch_dialog_rows_are_translated() {
         assert!(h.widget(continuity).is_some(), "{lang}: the Continuity row must show {continuity:?}");
         assert!(h.widget(through).is_some(), "{lang}: the points input must show {through:?}");
         // The continuity in the language too, in words (the code is in the hover text).
-        if let Some(crate::dialogs::Dialog { kind: Kind::Surface(crate::dialogs_surface::Surf::Patch { continuity }), .. }) = h.app.dialog.as_mut() {
+        if let Some(crate::dialogs::Dialog { kind: Kind::Surface(crate::dialogs_surface::Surf::Patch { continuity, .. }), .. }) =
+            h.app.dialog.as_mut()
+        {
             *continuity = solidcraft_engine::kernel::Continuity::G1;
         }
         h.frames(2);

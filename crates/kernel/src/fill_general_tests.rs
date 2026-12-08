@@ -293,6 +293,17 @@ fn a_five_sided_window_fills_g1_and_through_a_point() {
 }
 
 #[test]
+fn patch_fits_an_interior_curve_without_moving_the_rim() {
+    // A transverse line sitting outside the nominal fill of a cylindrical wall.
+    let (open, rim) = pentagon_window();
+    let rail = crate::PointPath::polyline(vec![Vec3::new(10.2, 0.0, 19.0), Vec3::new(10.2, 0.0, 21.0)]);
+    let patch = crate::patch_with_guides(&[&open], &rim, &spec(Continuity::G0), &[rail]).unwrap();
+    let points: Vec<_> = (0..=17).map(|k| Vec3::new(10.2, 0.0, 19.0 + f64::from(k) * 2.0 / 17.0)).collect();
+    assert!(crate::trimmed_guides(&patch, &points, 0.001).unwrap().into_iter().all(|on_patch| on_patch));
+    check_face("interior rail", &open, &patch);
+}
+
+#[test]
 fn a_hexagonal_rim_fills_through_a_point_and_g1_to_walls_meeting_at_angles_holds_away_from_the_corners() {
     // A hexagonal prism's top cut by a sideways cylinder: six walls meeting at 120°.
     let corners: Vec<Vec2> = (0..6).map(|k| Vec2::from_angle(0.3 + k as f64 * std::f64::consts::TAU / 6.0) * 20.0).collect();
@@ -344,6 +355,11 @@ fn per_edge_continuity_and_hostile_specs() {
     let (fill, r) = patch_edges_report(&open, &rim, &spec).unwrap();
     report("pentagon, two edges g1/g2", &r);
     check_face("pentagon, two edges g1/g2", &open, &fill);
+    let scaled = PatchSpec { strengths: vec![(rim[2], 0.5)], ..spec.clone() };
+    let (weighted, weighted_report) = patch_edges_report(&open, &rim, &scaled).unwrap();
+    assert!(weighted_report.normal_excess_deg <= PATCH_ANGLE_TOL_DEG);
+    assert_ne!(measure(&weighted).unwrap().area, measure(&fill).unwrap().area);
+    assert!(patch_edges_report(&open, &rim, &PatchSpec { strengths: vec![(rim[2], f64::NAN)], ..scaled }).is_err());
     let bad = |spec: PatchSpec| patch_edges_report(&open, &rim, &spec).is_err();
     let g1 = PatchSpec { continuity: Continuity::G1, ..PatchSpec::default() };
     assert!(bad(PatchSpec { edges: vec![(Vec3::new(0.0, 0.0, 40.0), Continuity::G1)], ..g1.clone() }), "an edge off the loop");

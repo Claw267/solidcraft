@@ -68,6 +68,19 @@ pub fn triangle_parameters(
 /// Immutable validated rational tensor basis; solve coordinates remain separate.
 #[derive(Clone, Debug)]
 pub struct TensorBasis(kernel::basis::TensorBasis);
+
+/// A frozen tensor row for normal curvature perpendicular to a patch side.
+pub struct TransverseRow {
+    /// Unit normal, oriented toward the optional reference.
+    pub normal: Vec3,
+    /// Control coefficients of the unit transverse second derivative.
+    pub terms: Vec<(usize, usize, f64)>,
+    /// Squared transverse speed before normalization.
+    pub speed_squared: f64,
+    /// Signed normal curvature at the current control net.
+    pub curvature: f64,
+}
+
 impl TensorBasis {
     /// Validate and retain knots and fixed weights once per guided patch.
     pub fn new(
@@ -80,6 +93,11 @@ impl TensorBasis {
     /// Fixed rational weight at a stable local coefficient.
     pub fn weight(&self, i: usize, j: usize) -> Option<f64> {
         self.0.weight(i, j)
+    }
+    /// Validate a fitted tensor surface before accepting the correction.
+    pub fn valid_surface(&self, points: &[Vec3]) -> solidcore::Result<bool> {
+        self.0
+            .valid_surface(points, |p| solidcore_convert::vec3(*p))
     }
     /// One-sided derivative row through guided fifth order.
     pub fn row(
@@ -101,5 +119,30 @@ impl TensorBasis {
         self.0
             .normal(points, uv, |point| solidcore_convert::vec3(*point))
             .map(record_vec3)
+    }
+
+    /// Normal curvature and its frozen row, oriented toward the supplied normal when present.
+    pub fn transverse_row(
+        &self,
+        points: &[Vec3],
+        uv: [f64; 2],
+        along_u: bool,
+        reference: Option<Vec3>,
+    ) -> solidcore::Result<Option<TransverseRow>> {
+        Ok(self
+            .0
+            .transverse_row(
+                points,
+                uv,
+                along_u,
+                reference.map(solidcore_convert::vec3),
+                |point| solidcore_convert::vec3(*point),
+            )?
+            .map(|row| TransverseRow {
+                normal: record_vec3(row.normal),
+                terms: row.terms,
+                speed_squared: row.speed_squared,
+                curvature: row.curvature,
+            }))
     }
 }

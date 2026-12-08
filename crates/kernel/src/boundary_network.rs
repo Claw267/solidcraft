@@ -17,7 +17,7 @@ use solidcore_ops::network::{
 use solidcore_record::brep::Brep;
 use solidcore_record::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_geom::brep::eval::CurveEval;
-use solidcraft_geom::bspline::NurbsSurface;
+use solidcraft_geom::bspline::{HPoint, NurbsSurface};
 use solidcraft_geom::prelude::*;
 
 use crate::body::Body;
@@ -450,6 +450,111 @@ fn path_pieces(path: &PointPath) -> Result<Vec<(solidcore_record::brep::Curve, [
     Ok(out)
 }
 
+/// Adapt a single polynomial guide span at the planar support edges it meets.
+/// Split off only the ends that need correction. A quintic end span keeps the last
+/// three controls at its join with the original rail, preserving both derivatives there.
+pub fn adapt_boundary_guide(path: &PointPath, sections: &[BoundaryCurve<'_>]) -> Result<PointPath> {
+    use solidcore_record::brep::Curve;
+    let segments = path.segs()?;
+    let [seg] = segments.as_slice() else {
+        return Err(KernelError::Invalid("guide adaptation needs one polynomial spline span".into()));
+    };
+    let ends = [seg.start(), seg.end()];
+    let mut planes = [None; 2];
+    for section in sections.iter().filter(|s| s.continuity != Continuity::G0) {
+        let CurveSource::Edges { body, at } = &section.source else { continue };
+        let (chain, _) = crate::surfaces::picked_chain(body, at)?;
+        let record = body.record();
+        for (index, _) in chain {
+            let Some([use_]) = record.edges.get(index).map(|edge| edge.uses.as_slice()) else { continue };
+            let Some(plane) = body.planar_face(use_.face as usize) else { continue };
+            for (stop, p) in ends.into_iter().enumerate() {
+                if plane.height(p).abs() <= CROSS_TOLERANCE
+                    && body.closest_to_point(&[], &[index], p.into())?.is_some_and(|result| result.distance <= CROSS_TOLERANCE)
+                {
+                    let count = if section.continuity == Continuity::G2 { 2 } else { 1 };
+                    planes[stop] = Some((Plane { origin: p, ..plane }, count));
+                }
+            }
+        }
+    }
+    if planes.iter().all(Option::is_none) {
+        return Ok(path.clone());
+    }
+    let pieces = path_pieces(path)?;
+    let [(curve, interval)] = pieces.as_slice() else {
+        return Err(KernelError::Invalid("guide adaptation needs one polynomial spline span".into()));
+    };
+    let mut middle =
+        as_spline(curve.clone(), *interval).ok_or_else(|| KernelError::Invalid("guide adaptation needs a non-rational spline".into()))?;
+    let Curve::Spline { points, .. } = &middle else {
+        return Err(KernelError::Invalid("guide adaptation needs a non-rational spline".into()));
+    };
+    let [start, end] = interval;
+    let [first, last] = planes;
+    let needs_adaptation = |plane: Plane, count: usize, reversed| {
+        let degree = points.len().saturating_sub(1);
+        (1..=count.min(degree)).any(|offset| {
+            let i = if reversed { degree - offset } else { offset };
+            points.get(i).is_some_and(|p| plane.height(Vec3::from(*p)).abs() > 1e-10)
+        })
+    };
+    // These are fractions of the original spline parameter, not of its arc length.
+    const END_FRACTION: f64 = 0.2;
+    let split = |curve: &Curve, t| solidcore_ops::curve_knots::split_at(curve, t).map_err(|e| KernelError::Invalid(format!("guide adaptation: {e}")));
+    let first = first.filter(|&(plane, count)| needs_adaptation(plane, count, false));
+    let last = last.filter(|&(plane, count)| needs_adaptation(plane, count, true));
+    if first.is_none() && last.is_none() {
+        return Ok(path.clone());
+    }
+    let mut spans = Vec::with_capacity(3);
+    if let Some((plane, count)) = first {
+        let (head, rest) = split(&middle, start + (end - start) * END_FRACTION)?;
+        spans.push(adapt_guide_span(head, plane, count, false)?);
+        middle = rest;
+    }
+    let tail = if let Some((plane, count)) = last {
+        let (rest, tail) = split(&middle, end - (end - start) * END_FRACTION)?;
+        middle = rest;
+        Some(adapt_guide_span(tail, plane, count, true)?)
+    } else {
+        None
+    };
+    spans.push(guide_bezier(middle)?);
+    spans.extend(tail);
+    Ok(PointPath { pieces: vec![crate::PathPiece::Segs(spans)] })
+}
+
+fn adapt_guide_span(curve: solidcore_record::brep::Curve, plane: Plane, count: usize, reversed: bool) -> Result<PathSeg> {
+    use solidcore_record::brep::Curve;
+    let Curve::Spline { points, .. } = &curve else {
+        return Err(KernelError::Invalid("guide adaptation needs a non-rational spline".into()));
+    };
+    let degree = points.len().saturating_sub(1).max(5);
+    let (mut elevated, _) =
+        solidcore_ops::curve_knots::set_degree(&curve, degree, 0.0).map_err(|e| KernelError::Invalid(format!("guide adaptation: {e}")))?;
+    let Curve::Spline { points, .. } = &mut elevated else {
+        return Err(KernelError::Invalid("guide adaptation needs a non-rational spline".into()));
+    };
+    for offset in 1..=count {
+        let i = if reversed { degree - offset } else { offset };
+        if let Some(point) = points.get_mut(i) {
+            *point = plane.to_world(plane.to_local(Vec3::from(*point))).into();
+        }
+    }
+    guide_bezier(elevated)
+}
+
+fn guide_bezier(curve: solidcore_record::brep::Curve) -> Result<PathSeg> {
+    let solidcore_record::brep::Curve::Spline { points, .. } = curve else {
+        return Err(KernelError::Invalid("guide adaptation needs a non-rational spline".into()));
+    };
+    let controls = points.into_iter().map(|p| HPoint::weighted(Vec3::from(p), 1.0)).collect::<Vec<_>>();
+    crate::SpaceBezier::new(&controls)
+        .map(PathSeg::Bezier)
+        .ok_or_else(|| KernelError::Invalid("guide adaptation could not build the spline span".into()))
+}
+
 /// The record curve `c` as a spline on its own parameter over `interval` (a line as a degree-1
 /// spline whose knots span `interval`, its parameter as the line's: `start + t * (end - start)`,
 /// which an edge's interval need not keep inside `[0, 1]`); `None` for a curve with no spline form
@@ -863,6 +968,42 @@ mod tests {
     fn sheet() -> Body {
         let sq = Loop2::polygon(&[Vec2::new(0.0, -10.0), Vec2::new(10.0, -10.0), Vec2::new(10.0, 0.0), Vec2::new(0.0, 0.0)]);
         patch_region(&Plane::XY, &Region2 { outer: sq, holes: vec![] }).unwrap()
+    }
+
+    #[test]
+    fn adapting_a_guide_keeps_the_middle_and_joins_it_with_two_derivatives() {
+        let support = sheet();
+        let section = BoundaryCurve {
+            label: "Support".into(),
+            source: CurveSource::Edges { body: &support, at: vec![Vec3::new(5.0, 0.0, 0.0)] },
+            continuity: Continuity::G2,
+            strength: 1.0,
+        };
+        let original =
+            crate::SpaceBezier::cubic([Vec3::new(10.0, 0.0, 0.0), Vec3::new(10.0, 4.0, 2.0), Vec3::new(10.0, 12.0, 5.0), Vec3::new(10.0, 20.0, 9.0)])
+                .unwrap();
+        // Use the ordinary planar sketch representation of the polynomial.
+        let plane = Plane { origin: Vec3::new(10.0, 0.0, 0.0), x: Vec3::Y, y: Vec3::Z };
+        let [p0, p1, p2, p3] = [Vec2::ZERO, Vec2::new(4.0, 2.0), Vec2::new(12.0, 5.0), Vec2::new(20.0, 9.0)];
+        let path = PointPath { pieces: vec![crate::PathPiece::Segs(vec![PathSeg::Curve { plane, seg: Seg2::Cubic { p0, p1, p2, p3 } }])] };
+        let adapted = adapt_boundary_guide(&path, &[section]).unwrap().segs().unwrap();
+        let [PathSeg::Bezier(head), PathSeg::Bezier(middle)] = &adapted[..] else {
+            panic!("expected a corrected head and an exact remainder");
+        };
+        for p in &head.ctrl()[..3] {
+            assert!(p.project().unwrap().z.abs() < 1e-12);
+        }
+        let second = |span: &crate::SpaceBezier, end: bool| {
+            let n = span.degree();
+            let ctrl = span.ctrl();
+            let i = if end { n - 2 } else { 0 };
+            (ctrl[i + 2] - ctrl[i + 1] * 2.0 + ctrl[i]).xyz() * (n * (n - 1)) as f64
+        };
+        assert!((head.derivative(1.0).unwrap() / 0.2).dist(middle.derivative(0.0).unwrap() / 0.8) < 1e-10);
+        assert!((second(head, true) / 0.04).dist(second(middle, false) / 0.64) < 1e-10);
+        for f in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            assert!(middle.point(f).unwrap().dist(original.point(0.2 + 0.8 * f).unwrap()) < 1e-12);
+        }
     }
 
     /// A curve that leans out of a conditioned face is named with that face's curve, the angle,

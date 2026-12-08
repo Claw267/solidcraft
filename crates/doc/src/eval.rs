@@ -24657,7 +24657,7 @@ mod shaft_spline;
 pub use shaft_spline::{shaft_radius_at, spline_start_at};
 #[path = "eval_surface.rs"]
 mod surface;
-pub use surface::refined_symmetric_uses_half_walls;
+pub use surface::{adapted_loft_guide, refined_symmetric_uses_half_walls};
 #[path = "eval_tab_slot.rs"]
 pub(crate) mod tab_slot;
 
