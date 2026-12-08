@@ -475,9 +475,14 @@ struct SidePiece {
     at: [f64; 2],
 }
 
-/// The region's sides (module docs): the chains of edges between the loop's corners, the first
-/// starting at a corner; each edge its own side when the loop has fewer than three corners. And
-/// whether it has three or more.
+/// Whether the isoparametric solver would split the contour into multiple faces.
+pub fn needs_trimmed_face(edges: &[IsoEdge], corner_turn: f64) -> bool {
+    let (sides, cornered) = loop_sides(edges, corner_turn);
+    !cornered || sides.len() > 4
+}
+
+/// The chains of edges between the loop's corners, starting at a corner. When the loop has
+/// fewer than three corners each edge is its own side, and the second result is false.
 fn loop_sides(edges: &[IsoEdge], corner_turn: f64) -> (Vec<Vec<SidePiece>>, bool) {
     let n = edges.len();
     let whole = |k: usize| SidePiece { edge: k, range: edges.get(k).map_or([0.0, 1.0], IsoEdge::domain), at: [0.0, 1.0] };

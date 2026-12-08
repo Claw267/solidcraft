@@ -40,6 +40,7 @@ fn setback_hole(r: f64, s: f64, g2: bool) -> impl FnMut(usize, &[f64]) -> Result
                     p,
                     up,
                     across: Some(Across { leave, normal, bend: g2.then_some(Vec3::ZERO), jet: None }),
+                    strength: 1.0,
                     corner: *t == 0.0,
                     clash: false,
                 })
@@ -85,6 +86,32 @@ fn a_setback_corner_hole_is_filled_g2_to_its_rounds_and_faces() {
 }
 
 #[test]
+fn patch_strength_changes_the_surface_while_meeting_the_same_boundary_conditions() {
+    let fit = |strength: f64| {
+        let mut rim = setback_hole(5.0, 8.0, true);
+        fill_matched_patch(
+            6,
+            &mut |k, ts| {
+                let mut stations = rim(k, ts)?;
+                for (station, &t) in stations.iter_mut().zip(ts) {
+                    let blend = (t.min(1.0 - t) / 0.2).clamp(0.0, 1.0);
+                    station.strength = 1.0 + blend * blend * (3.0 - 2.0 * blend) * (strength - 1.0);
+                }
+                Ok(stations)
+            },
+            &spec(),
+        )
+        .unwrap()
+    };
+    let weak = fit(0.5);
+    let strong = fit(1.5);
+    for candidate in [&weak, &strong] {
+        assert!(candidate.fill.deviation <= TOL && candidate.normal_deviation <= ANGLE && candidate.curvature_mismatch <= CURVATURE);
+    }
+    assert_ne!(weak.fill.surface, strong.fill.surface);
+}
+
+#[test]
 fn a_setback_corner_hole_is_filled_g1_on_a_coarser_grid() {
     let f = fill_matched(6, &mut setback_hole(5.0, 8.0, false), &spec()).unwrap();
     eprintln!("setback hole G1: spans {:?}, deviation {:e}, normal {:.5}°", f.spans, f.fill.deviation, f.normal_deviation.to_degrees());
@@ -116,7 +143,14 @@ fn a_hole_in_a_cylinder_is_filled_with_the_cylinder_to_the_second_order() {
                 // over the radius, bending away from the normal.
                 let across = leave - Vec3::X * leave.x;
                 let bend = normal * (-across.len2() / r);
-                Ok(Station { p, up: normal, across: Some(Across { leave, normal, bend: Some(bend), jet: None }), corner: false, clash: false })
+                Ok(Station {
+                    p,
+                    up: normal,
+                    across: Some(Across { leave, normal, bend: Some(bend), jet: None }),
+                    strength: 1.0,
+                    corner: false,
+                    clash: false,
+                })
             })
             .collect()
     };
@@ -137,7 +171,14 @@ fn hostile_matched_fills_are_refused() {
             .map(|t| {
                 let a = t * std::f64::consts::TAU / 3.0;
                 let p = Vec3::new(a.cos(), a.sin(), 0.0);
-                Station { p, up: Vec3::Z, across: Some(Across { leave: Vec3::Z, normal: p, bend: None, jet: None }), corner: false, clash: false }
+                Station {
+                    p,
+                    up: Vec3::Z,
+                    across: Some(Across { leave: Vec3::Z, normal: p, bend: None, jet: None }),
+                    strength: 1.0,
+                    corner: false,
+                    clash: false,
+                }
             })
             .collect())
     };

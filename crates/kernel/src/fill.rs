@@ -391,17 +391,37 @@ fn general_fill(
             Some(Some(side)) => ts.iter().map(|t| side.across(record, *t).map_err(|e| e.to_string())).collect(),
         }
     };
-    let spec = IsoSpec {
-        tol: face_tolerance(body),
-        angle_tol: PATCH_ANGLE_TOL_DEG.to_radians(),
-        crown: spec.crown,
-        corner_turn: CORNER_TURN_DEG.to_radians(),
-        points: &spec.points,
-        strengths: &scales,
+    let angle_tol = PATCH_ANGLE_TOL_DEG.to_radians();
+    let corner_turn = CORNER_TURN_DEG.to_radians();
+    let trimmed = if spec.crown == 0.0
+        && chain.len() == pieces.len()
+        && orders.iter().any(|&order| order != Continuity::G0)
+        && orders.iter().all(|&order| continuity_order(order) <= 2)
+        && solidcraft_geom::fill_iso::needs_trimmed_face(&edges, corner_turn)
+    {
+        match trimmed_fill(body, record, chain, &scales, spec, &mut across) {
+            Ok((patch, report, target)) if report.jumps[2] <= target => return Ok((patch, report)),
+            Ok((patch, report, _)) => Some((patch, report)),
+            Err(error) => {
+                log::debug!("patch: using the isoparametric fill after the trimmed fit failed: {error}");
+                None
+            }
+        }
+    } else {
+        None
     };
+    let spec = IsoSpec { tol: face_tolerance(body), angle_tol, crown: spec.crown, corner_turn, points: &spec.points, strengths: &scales };
     let fill = solidcraft_geom::fill_iso::iso_fill(&edges, &mut across, &spec).map_err(spline_error)?;
-    let made = quilt_body(body, record, &pieces, &fill, face_tolerance(body))?;
     let a = fill.achieved;
+    // The existing fill can accept a residual G2 mismatch after refinement. When a regular
+    // trimmed face already meets the position and tangent tolerances, prefer it if its worst
+    // measured transverse curvature mismatch is no greater than the existing fill's.
+    if let Some((patch, report)) = trimmed
+        && report.jumps[2] <= a.jumps[2]
+    {
+        return Ok((patch, report));
+    }
+    let made = quilt_body(body, record, &pieces, &fill, face_tolerance(body))?;
     let report = PatchReport {
         general: true,
         gap: 0.0,
@@ -412,6 +432,106 @@ fn general_fill(
         point_gap: a.point_deviation,
     };
     Ok((made, report))
+}
+
+/// Try a regular, single surface trimmed by the original loop edges. Return its measured
+/// conditions and the nominal curvature target, so the caller can compare the candidate.
+fn trimmed_fill(
+    body: &Body,
+    record: &b::Brep,
+    chain: &[(usize, bool)],
+    strengths: &[f64],
+    spec: &PatchSpec,
+    across: &mut dyn FnMut(usize, &[f64]) -> std::result::Result<Vec<Option<Across>>, String>,
+) -> Result<(Body, PatchReport, f64)> {
+    use solidcraft_geom::fill_general::{FillSpec, fill_general};
+
+    let mut sides = chain.iter().map(|&(edge, forward)| Side::new(record, edge, forward)).collect::<Result<Vec<_>>>()?;
+    let fail = |s: &str| KernelError::Invalid(format!("trimmed patch: {s}"));
+    let mut rim = Vec::new();
+    for side in &mut sides {
+        for i in 0..8 {
+            rim.push(side.point(i as f64 / 8.0).ok_or_else(|| fail("could not sample the contour"))?);
+        }
+    }
+    let origin = rim.iter().copied().fold(Vec3::ZERO, |a, b| a + b) / rim.len() as f64;
+    let area = rim.iter().zip(rim.iter().cycle().skip(1)).fold(Vec3::ZERO, |a, (&p, &q)| a + (p - origin).cross(q - origin));
+    let up = area.normalized().ok_or_else(|| fail("the contour encloses no projected area"))?;
+    let size = 2.0 * rim.iter().map(|&p| p.dist(origin)).fold(solidcraft_geom::LINEAR_TOL, f64::max);
+    let angle_tol = PATCH_ANGLE_TOL_DEG.to_radians();
+    let turn = CORNER_TURN_DEG.to_radians().cos();
+    let n = sides.len();
+    let mut corners = Vec::with_capacity(n);
+    for k in 0..n {
+        let prev = (k + n - 1) % n;
+        let corner = sides[prev].direction(1.0).zip(sides[k].direction(0.0)).is_none_or(|(a, b)| a.dot(b) < turn);
+        let arriving = across(prev, &[sides[prev].interval[1]]).map_err(KernelError::Invalid)?;
+        let leaving = across(k, &[sides[k].interval[0]]).map_err(KernelError::Invalid)?;
+        let clash = arriving
+            .first()
+            .copied()
+            .flatten()
+            .zip(leaving.first().copied().flatten())
+            .is_some_and(|(a, b)| a.normal.dot(b.normal).abs() < angle_tol.cos());
+        corners.push((corner, clash));
+    }
+    let mut stations = |k: usize, ts: &[f64]| -> std::result::Result<Vec<Station>, String> {
+        let side = sides.get_mut(k).ok_or("no contour side")?;
+        let [a, b] = side.interval;
+        let params: Vec<_> = ts.iter().map(|&t| a + (b - a) * t).collect();
+        let conditions = across(k, &params)?;
+        let (corner, clash) = *corners.get(k).ok_or("no corner information")?;
+        let strength = strengths.get(k).copied().unwrap_or(1.0);
+        ts.iter()
+            .zip(conditions)
+            .map(|(&t, across)| {
+                let p = side.point(t).ok_or("an edge has no point there")?;
+                let up = across.and_then(|c| side.direction(t).and_then(|d| d.cross(c.leave).normalized())).unwrap_or(up);
+                let blend = (t.min(1.0 - t) / 0.2).clamp(0.0, 1.0);
+                let strength = 1.0 + blend * blend * (3.0 - 2.0 * blend) * (strength - 1.0);
+                Ok(Station { p, up, across, strength, corner: t == 0.0 && corner, clash: t == 0.0 && clash })
+            })
+            .collect()
+    };
+    let tol = face_tolerance(body);
+    let graph = if spec.points.is_empty() {
+        solidcraft_geom::fill_matched::fill_matched_patch(n, &mut stations, &MatchedSpec { tol, angle_tol, curvature_tol: f64::MAX }).ok()
+    } else {
+        None
+    };
+    let (surface, ccw, projection, mut report) = if let Some(graph) = graph {
+        // A height field of a simple projected loop cannot fold in that direction. Its
+        // pcurves are exact projections of the original 3D contour curves.
+        let projection = Projection { origin: graph.fill.origin, axes: graph.fill.axes };
+        let mut report = PatchReport {
+            gap: graph.fill.deviation,
+            normal_deviation_deg: graph.normal_deviation.to_degrees(),
+            normal_deviation_all_deg: graph.normal_deviation_all.to_degrees(),
+            ..PatchReport::default()
+        };
+        report.jumps[2] = graph.curvature_mismatch;
+        (crate::surfaces::spline_surface(&graph.fill.surface), graph.fill.counter_clockwise, Some(projection), report)
+    } else {
+        let fit = fill_general(n, &mut stations, &FillSpec { tol, angle_tol, curvature_tol: f64::MAX, crown: 0.0, points: &spec.points })
+            .map_err(spline_error)?;
+        let mut report = PatchReport {
+            gap: fit.deviation,
+            normal_deviation_deg: fit.normal_deviation.to_degrees(),
+            normal_deviation_all_deg: fit.normal_deviation_all.to_degrees(),
+            point_gap: fit.point_deviation,
+            ..PatchReport::default()
+        };
+        report.jumps[2] = fit.curvature_mismatch;
+        (crate::surfaces::spline_surface(&fit.surface), fit.counter_clockwise, None, report)
+    };
+    let pcurves = projection.as_ref().map_or(Pcurves::Computed, Pcurves::Projected);
+    let patch = patch_body(body, record, chain, surface, ccw, &pcurves, tol)?;
+    if patch.face_count() != 1 || patch.edge_count() != chain.len() {
+        return Err(fail("the trim did not retain one face and all contour edges"));
+    }
+    report.general = true;
+    report.normal_excess_deg = report.normal_deviation_deg;
+    Ok((patch, report, angle_tol / solidcraft_geom::fill_iso::turn(1.0, 2, size)))
 }
 
 /// How far (degrees) the loop may turn at a vertex for it not to be a corner of the loop.
@@ -456,7 +576,7 @@ pub(crate) fn matched_patch(body: &Body, chain: &[(usize, bool)], curvature_tol:
                 let p = side.point(t).ok_or("an edge has no point there")?;
                 let across = face.across(&record, a + (z - a) * t).map_err(|e| e.to_string())?.ok_or("an edge has no tangent there")?;
                 let at_corner = t == 0.0 && corner.get(k).copied().unwrap_or(false);
-                Ok(Station { p, up: across.normal, across: Some(across), corner: at_corner, clash: false })
+                Ok(Station { p, up: across.normal, across: Some(across), strength: 1.0, corner: at_corner, clash: false })
             })
             .collect()
     };

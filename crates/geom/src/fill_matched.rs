@@ -47,7 +47,7 @@
 //! hostile: sizes are capped and every evaluation checked; nothing here panics.
 
 use crate::bspline::{SplineError, SplineResult, invalid};
-use crate::fill::{Grid, LoopFill, LoopFrame, MAX_LOOP_POINTS, SMOOTHNESS, check_projectable, loop_frame};
+use crate::fill::{Grid, LoopFill, LoopFrame, MAX_LOOP_POINTS, SMOOTHNESS, check_projectable, inside_loop, loop_frame};
 use crate::fill_general::Station;
 use crate::fill_solve::Band;
 use crate::prelude::*;
@@ -112,6 +112,24 @@ pub fn fill_matched(
     stations: &mut dyn FnMut(usize, &[f64]) -> Result<Vec<Station>, String>,
     spec: &MatchedSpec,
 ) -> SplineResult<MatchedFill> {
+    fit_matched(sides, stations, spec, false)
+}
+
+/// A trimmed patch may have a separate transition strength for each side.
+pub fn fill_matched_patch(
+    sides: usize,
+    stations: &mut dyn FnMut(usize, &[f64]) -> Result<Vec<Station>, String>,
+    spec: &MatchedSpec,
+) -> SplineResult<MatchedFill> {
+    fit_matched(sides, stations, spec, true)
+}
+
+fn fit_matched(
+    sides: usize,
+    stations: &mut dyn FnMut(usize, &[f64]) -> Result<Vec<Station>, String>,
+    spec: &MatchedSpec,
+    weighted: bool,
+) -> SplineResult<MatchedFill> {
     if sides == 0 || sides.saturating_mul(16) > MAX_LOOP_POINTS / 2 {
         return Err(SplineError::TooLarge(format!("a loop of {sides} sides (at most {})", MAX_LOOP_POINTS / 32)));
     }
@@ -145,7 +163,7 @@ pub fn fill_matched(
                 all.push((*b, false));
             }
         }
-        match fit_round(&all, spec, level)? {
+        match fit_round(&all, spec, level, 2 * per, weighted)? {
             Round::Done(fill) => return Ok(*fill),
             Round::Denser(s, at) => {
                 best = best.min(s);
@@ -175,7 +193,10 @@ pub fn fill_matched(
 }
 
 fn finite_station(s: &Station) -> bool {
-    s.p.is_finite() && s.across.is_none_or(|a| a.leave.is_finite() && a.normal.is_finite() && a.bend.is_none_or(|b| b.is_finite()))
+    s.p.is_finite()
+        && s.strength.is_finite()
+        && s.strength > 0.0
+        && s.across.is_none_or(|a| a.leave.is_finite() && a.normal.is_finite() && a.bend.is_none_or(|b| b.is_finite()))
 }
 
 /// How close a grid came.
@@ -218,6 +239,8 @@ struct Row {
     /// G2: the leave direction's plane components `(a, b)` and the second derivative of `h`
     /// along them, `κ / N·n`, with `κ` itself.
     curvature: Option<([f64; 2], f64, f64)>,
+    /// Projected leave direction and the reach of the soft interior continuation.
+    continuation: Option<([f64; 2], f64)>,
     /// How near the station is to a corner, and to a clashing corner: its distance along the
     /// loop to the nearer of the two around it, as a share of the run between them (0 at a
     /// corner, ½ midway; 1 with no corner).
@@ -281,6 +304,7 @@ fn rows(all: &[(Station, bool)], f: &LoopFrame) -> SplineResult<Vec<Row>> {
             fitted: *fitted,
             gradient,
             curvature,
+            continuation: st.across.map(|a| ([a.leave.dot(f.x), a.leave.dot(f.y)], st.strength)),
             to_corner: share(&corners, at(k)),
             to_clash: share(&clashes, at(k)),
             corner: st.corner,
@@ -314,7 +338,7 @@ fn derivatives(grid: &Grid, heights: &[f64], q: [f64; 2]) -> Option<[f64; 6]> {
 }
 
 /// One grid's fit of the rows: the normal equations of the weighed rows and the energy.
-fn solve(grid: &Grid, rows: &[Row], cell: f64) -> SplineResult<Vec<f64>> {
+fn solve(grid: &Grid, rows: &[Row], cell: f64, level: usize, weighted: bool) -> SplineResult<Vec<f64>> {
     let [cu, cv] = grid.count;
     let n = cu * cv;
     let mut band = Band::new(n, 3 * cu + 3)?;
@@ -331,6 +355,12 @@ fn solve(grid: &Grid, rows: &[Row], cell: f64) -> SplineResult<Vec<f64>> {
         }
     };
     let mut fitted = 0usize;
+    let rim: Vec<_> = rows.iter().map(|r| r.q).collect();
+    let refine = if weighted { level as f64 / MIN_SPANS as f64 } else { 1.0 };
+    // On fine grids give the geometric data precedence over the fairness and strength terms.
+    let position_weight = (refine / 8.0).max(1.0);
+    let tangent_weight = (refine / 2.0).max(1.0);
+    let curvature_weight = (refine / 4.0).max(1.0);
     for row in rows.iter().filter(|r| r.fitted) {
         let basis = |r: [usize; 2]| -> SplineResult<(usize, [f64; 4], usize, [f64; 4])> {
             let (Some((i0, bu)), Some((j0, bv))) = (grid.basis_derivative(0, row.q[0], r[0]), grid.basis_derivative(1, row.q[1], r[1])) else {
@@ -349,20 +379,20 @@ fn solve(grid: &Grid, rows: &[Row], cell: f64) -> SplineResult<Vec<f64>> {
             }
             Ok(t)
         };
-        add(&terms([0, 0], 1.0)?, row.h, 1.0, &mut band, &mut rhs);
+        add(&terms([0, 0], 1.0)?, row.h, position_weight, &mut band, &mut rhs);
         fitted += 1;
         if row.corner {
             continue;
         }
         if let Some((g, _)) = row.gradient {
-            let w = cell * fade(row.to_clash);
+            let w = tangent_weight * cell * fade(row.to_clash);
             if w > 0.0 {
                 add(&terms([1, 0], 1.0)?, g[0], w, &mut band, &mut rhs);
                 add(&terms([0, 1], 1.0)?, g[1], w, &mut band, &mut rhs);
             }
         }
         if let Some(([a, b], second, _)) = row.curvature {
-            let w = cell * cell * fade(row.to_corner) * fade(row.to_clash);
+            let w = curvature_weight * cell * cell * fade(row.to_corner) * fade(row.to_clash);
             if w > 0.0 {
                 // a² h_uu + 2ab h_uv + b² h_vv, the three derivatives' terms summed per control
                 // height.
@@ -376,6 +406,26 @@ fn solve(grid: &Grid, rows: &[Row], cell: f64) -> SplineResult<Vec<f64>> {
                     }
                 }
                 add(&sum, second, w, &mut band, &mut rhs);
+            }
+        }
+        // A weighted edge influences the interior over a different distance. This weak
+        // Taylor sample steers the shape while the same G1/G2 tolerances apply at the rim.
+        if weighted
+            && let Some((leave, strength)) = row.continuation
+            && let Some((gradient, _)) = row.gradient
+            && strength != 1.0
+        {
+            let advance = cell * strength;
+            let q = [row.q[0] + advance * leave[0], row.q[1] + advance * leave[1]];
+            if inside_loop(q, &rim)
+                && let (Some((i, u)), Some((j, v))) = (grid.basis_derivative(0, q[0], 0), grid.basis_derivative(1, q[1], 0))
+            {
+                let terms: Vec<_> =
+                    v.iter().enumerate().flat_map(|(b, &wv)| u.iter().enumerate().map(move |(a, &wu)| ((j + b) * cu + i + a, wu * wv))).collect();
+                let slope = gradient[0] * leave[0] + gradient[1] * leave[1];
+                let second = row.curvature.map_or(0.0, |(_, second, _)| second);
+                let h = row.h + advance * (slope + 0.5 * advance * second);
+                add(&terms, h, 0.05 * fade(row.to_corner) * fade(row.to_clash), &mut band, &mut rhs);
             }
         }
     }
@@ -421,11 +471,16 @@ fn achieved(grid: &Grid, heights: &[f64], rows: &[Row], f: &LoopFrame) -> Spline
 }
 
 /// One round: the grids from `level` up, on these stations.
-fn fit_round(all: &[(Station, bool)], spec: &MatchedSpec, level: usize) -> SplineResult<Round> {
+fn fit_round(all: &[(Station, bool)], spec: &MatchedSpec, level: usize, per_side: usize, weighted: bool) -> SplineResult<Round> {
     let fitted: Vec<Vec3> = all.iter().filter(|(_, f)| *f).map(|(s, _)| s.p).collect();
     let frame = loop_frame(&fitted)?;
     let points: Vec<Vec3> = all.iter().map(|(s, _)| s.p).collect();
     let rows = rows(all, &frame)?;
+    let measured_curvature = !weighted
+        || rows.chunks(per_side).all(|side| {
+            !side.iter().any(|r| r.curvature.is_some())
+                || side.iter().any(|r| r.curvature.is_some() && !r.corner && r.to_corner >= FADE_SHARE && r.to_clash >= FADE_SHARE)
+        });
     let uv: Vec<[f64; 2]> = rows.iter().map(|r| r.q).collect();
     check_projectable(&points, &uv)?;
     let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
@@ -465,11 +520,11 @@ fn fit_round(all: &[(Station, bool)], spec: &MatchedSpec, level: usize) -> Splin
         }
         let grid = Grid::new(spans, lo, hi);
         let cell = grid.cell(0).max(grid.cell(1));
-        let heights = solve(&grid, &rows, cell)?;
+        let heights = solve(&grid, &rows, cell, level, weighted)?;
         let [dev, ang, ang_all, cur, cur_all] = achieved(&grid, &heights, &rows, &frame)?;
         let s = Shortfall { deviation: dev, angle: ang, curvature: cur };
         best = best.min(s);
-        if dev <= spec.tol && ang <= spec.angle_tol && cur <= spec.curvature_tol && holds {
+        if dev <= spec.tol && ang <= spec.angle_tol && cur <= spec.curvature_tol && holds && measured_curvature {
             let surface = grid.surface(&heights, frame.o, frame.x, frame.y, frame.n)?;
             let fill = LoopFill {
                 surface,
