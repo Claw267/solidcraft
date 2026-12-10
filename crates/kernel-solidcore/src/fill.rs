@@ -661,15 +661,15 @@ fn trimmed_fit(
             gap: graph.fill.deviation,
             normal_deviation_deg: graph.normal_deviation.to_degrees(),
             normal_deviation_all_deg: graph.normal_deviation_all.to_degrees(),
+            point_gap: graph.point_deviation,
             ..PatchReport::default()
         };
         report.jumps[2] = graph.curvature_mismatch;
         build(crate::surfaces::spline_surface(&graph.fill.surface), graph.fill.counter_clockwise, &Pcurves::Projected(&projection), report)
     };
-    let mut projected = None;
-    if spec.points.is_empty() {
+    let projected = {
         let mut fit = |curvature_tol| {
-            solidcraft_geom::fill_matched::fill_matched_patch(n, &mut stations, &MatchedSpec { tol, angle_tol, curvature_tol })
+            solidcraft_geom::fill_matched::fill_matched_patch_through(n, &mut stations, &MatchedSpec { tol, angle_tol, curvature_tol }, &spec.points)
                 .map_err(spline_error)
                 .and_then(&project)
         };
@@ -681,13 +681,13 @@ fn trimmed_fit(
                 {
                     return Ok(refined);
                 }
-                projected = Some(rough);
+                rough
             }
         }
-    }
+    };
     // A projected surface can be limited by its plane or fail to build its trim. Try the
     // free parametrization using exactly the same stations and the existing curvature target.
-    let curvature_tol = if projected.as_ref().is_some_and(Result::is_ok) { target } else { f64::MAX };
+    let curvature_tol = if projected.is_ok() { target } else { f64::MAX };
     let mut fit_free = |curvature_tol| {
         let fit =
             fill_general(n, &mut stations, &FillSpec { tol, angle_tol, curvature_tol, crown: 0.0, points: &spec.points }).map_err(spline_error)?;
@@ -710,8 +710,8 @@ fn trimmed_fit(
         return Ok(refined);
     }
     match (projected, free) {
-        (Some(Ok(projected)), Err(_)) => Ok(projected),
-        (Some(Err(projected)), Err(free)) => Err(fail(&format!("projected fit: {projected}; free fit: {free}"))),
+        (Ok(projected), Err(_)) => Ok(projected),
+        (Err(projected), Err(free)) => Err(fail(&format!("projected fit: {projected}; free fit: {free}"))),
         (_, free) => free,
     }
 }

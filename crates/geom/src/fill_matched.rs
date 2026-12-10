@@ -99,6 +99,7 @@ pub struct MatchedFill {
     /// station.
     pub curvature_mismatch: f64,
     pub curvature_mismatch_all: f64,
+    pub point_deviation: f64,
     /// Spans of the grid each way, and stations sampled.
     pub spans: [usize; 2],
     pub stations: usize,
@@ -113,7 +114,7 @@ pub fn fill_matched(
     stations: &mut dyn FnMut(usize, &[f64]) -> Result<Vec<Station>, String>,
     spec: &MatchedSpec,
 ) -> SplineResult<MatchedFill> {
-    fit_matched(sides, stations, spec, false)
+    fit_matched(sides, stations, spec, false, &[])
 }
 
 /// A trimmed patch may have a separate transition strength for each side.
@@ -122,7 +123,17 @@ pub fn fill_matched_patch(
     stations: &mut dyn FnMut(usize, &[f64]) -> Result<Vec<Station>, String>,
     spec: &MatchedSpec,
 ) -> SplineResult<MatchedFill> {
-    fit_matched(sides, stations, spec, true)
+    fill_matched_patch_through(sides, stations, spec, &[])
+}
+
+/// Fit a one-face patch with boundary continuity and points within its projected contour.
+pub fn fill_matched_patch_through(
+    sides: usize,
+    stations: &mut dyn FnMut(usize, &[f64]) -> Result<Vec<Station>, String>,
+    spec: &MatchedSpec,
+    points: &[Vec3],
+) -> SplineResult<MatchedFill> {
+    fit_matched(sides, stations, spec, true, points)
 }
 
 fn fit_matched(
@@ -130,9 +141,13 @@ fn fit_matched(
     stations: &mut dyn FnMut(usize, &[f64]) -> Result<Vec<Station>, String>,
     spec: &MatchedSpec,
     weighted: bool,
+    points: &[Vec3],
 ) -> SplineResult<MatchedFill> {
     if sides == 0 || sides.saturating_mul(16) > MAX_LOOP_POINTS / 2 {
         return Err(SplineError::TooLarge(format!("a loop of {sides} sides (at most {})", MAX_LOOP_POINTS / 32)));
+    }
+    if points.len() > crate::fill_general::MAX_FILL_POINTS || points.iter().any(|p| !p.is_finite()) {
+        return invalid("the interior points must be finite and within the patch's point limit");
     }
     let positive = |x: f64| x.is_finite() && x > 0.0;
     if !(positive(spec.tol) && positive(spec.angle_tol) && positive(spec.curvature_tol)) {
@@ -164,7 +179,7 @@ fn fit_matched(
                 all.push((*b, false));
             }
         }
-        match fit_round(&all, spec, level, 2 * per, weighted)? {
+        match fit_round(&all, spec, level, 2 * per, weighted, points)? {
             Round::Done(fill) => return Ok(*fill),
             Round::Denser(s, at) => {
                 best = best.min(s);
@@ -181,7 +196,7 @@ fn fit_matched(
         fit = fit.iter().zip(&check).map(|(f, c)| f.iter().zip(c).flat_map(|(a, b)| [*a, *b]).collect()).collect();
         per *= 2;
     }
-    Err(SplineError::Unsupported(format!(
+    let mut why = format!(
         "filling this loop with one surface meeting its neighbours: the closest fit stays {:e} off the loop (tolerance {:e}), turns {:.4}° from \
          its neighbours (tolerance {:.4}°) and misses their curvature by {:e} (tolerance {:e})",
         best.deviation,
@@ -190,7 +205,11 @@ fn fit_matched(
         spec.angle_tol.to_degrees(),
         best.curvature,
         spec.curvature_tol
-    )))
+    );
+    if !points.is_empty() {
+        why += &format!(", and stays {:e} off its interior points", best.point);
+    }
+    Err(SplineError::Unsupported(why))
 }
 
 fn finite_station(s: &Station) -> bool {
@@ -206,18 +225,19 @@ struct Shortfall {
     deviation: f64,
     angle: f64,
     curvature: f64,
+    point: f64,
 }
 
 impl Default for Shortfall {
     fn default() -> Shortfall {
-        Shortfall { deviation: f64::INFINITY, angle: f64::INFINITY, curvature: f64::INFINITY }
+        Shortfall { deviation: f64::INFINITY, angle: f64::INFINITY, curvature: f64::INFINITY, point: f64::INFINITY }
     }
 }
 
 impl Shortfall {
     /// The closer of two, by how many times its tolerance each misses.
     fn min(self, other: Shortfall) -> Shortfall {
-        let worst = |s: &Shortfall| s.deviation + s.angle + s.curvature;
+        let worst = |s: &Shortfall| s.deviation + s.angle + s.curvature + s.point;
         if worst(&other) < worst(&self) { other } else { self }
     }
 }
@@ -339,7 +359,7 @@ fn derivatives(grid: &Grid, heights: &[f64], q: [f64; 2]) -> Option<[f64; 6]> {
 }
 
 /// One grid's fit of the rows: the normal equations of the weighed rows and the energy.
-fn solve(grid: &Grid, rows: &[Row], cell: f64, level: usize, weighted: bool, tangent_scale: f64) -> SplineResult<Vec<f64>> {
+fn solve(grid: &Grid, rows: &[Row], cell: f64, level: usize, weighted: bool, scales: [f64; 2], points: &[([f64; 2], f64)]) -> SplineResult<Vec<f64>> {
     let [cu, cv] = grid.count;
     let n = cu * cv;
     let mut band = Band::new(n, 3 * cu + 3)?;
@@ -359,9 +379,9 @@ fn solve(grid: &Grid, rows: &[Row], cell: f64, level: usize, weighted: bool, tan
     let rim: Vec<_> = rows.iter().map(|r| r.q).collect();
     let refine = if weighted { level as f64 / MIN_SPANS as f64 } else { 1.0 };
     // On fine grids give the geometric data precedence over the fairness and strength terms.
-    let position_weight = (refine / 8.0).max(1.0);
-    let tangent_weight = (refine / 2.0).max(1.0) * tangent_scale;
-    let curvature_weight = (refine / 4.0).max(1.0);
+    let position_weight = (refine / 8.0).max(1.0) * scales[0];
+    let tangent_weight = (refine / 2.0).max(1.0) * scales[1];
+    let curvature_weight = (refine / 4.0).max(1.0) * scales[0];
     for row in rows.iter().filter(|r| r.fitted) {
         let basis = |r: [usize; 2]| -> SplineResult<(usize, [f64; 4], usize, [f64; 4])> {
             let (Some((i0, bu)), Some((j0, bv))) = (grid.basis_derivative(0, row.q[0], r[0]), grid.basis_derivative(1, row.q[1], r[1])) else {
@@ -430,6 +450,14 @@ fn solve(grid: &Grid, rows: &[Row], cell: f64, level: usize, weighted: bool, tan
             }
         }
     }
+    for &(q, height) in points {
+        let (Some((i, u)), Some((j, v))) = (grid.basis_derivative(0, q[0], 0), grid.basis_derivative(1, q[1], 0)) else {
+            return invalid("an interior point is outside the patch grid");
+        };
+        let terms: Vec<_> =
+            v.iter().enumerate().flat_map(|(b, &wv)| u.iter().enumerate().map(move |(a, &wu)| ((j + b) * cu + i + a, wu * wv))).collect();
+        add(&terms, height, 4.0 * position_weight, &mut band, &mut rhs);
+    }
     let lambda = FAIRNESS * fitted as f64 / n as f64 * grid.cell(0) * grid.cell(1);
     grid.add_energy(&mut band, lambda);
     band.solve(rhs).map_err(Into::into)
@@ -472,10 +500,10 @@ fn achieved(grid: &Grid, heights: &[f64], rows: &[Row], f: &LoopFrame) -> Spline
 }
 
 /// One round: the grids from `level` up, on these stations.
-fn fit_round(all: &[(Station, bool)], spec: &MatchedSpec, level: usize, per_side: usize, weighted: bool) -> SplineResult<Round> {
+fn fit_round(all: &[(Station, bool)], spec: &MatchedSpec, level: usize, per_side: usize, weighted: bool, points: &[Vec3]) -> SplineResult<Round> {
     let fitted: Vec<Vec3> = all.iter().filter(|(_, f)| *f).map(|(s, _)| s.p).collect();
     let frame = loop_frame(&fitted)?;
-    let points: Vec<Vec3> = all.iter().map(|(s, _)| s.p).collect();
+    let rim_points: Vec<Vec3> = all.iter().map(|(s, _)| s.p).collect();
     let rows = rows(all, &frame)?;
     let measured_curvature = !weighted
         || rows.chunks(per_side).all(|side| {
@@ -483,7 +511,18 @@ fn fit_round(all: &[(Station, bool)], spec: &MatchedSpec, level: usize, per_side
                 || side.iter().any(|r| r.curvature.is_some() && !r.corner && r.to_corner >= FADE_SHARE && r.to_clash >= FADE_SHARE)
         });
     let uv: Vec<[f64; 2]> = rows.iter().map(|r| r.q).collect();
-    check_projectable(&points, &uv)?;
+    check_projectable(&rim_points, &uv)?;
+    let interior = points
+        .iter()
+        .map(|&p| {
+            let d = p - frame.o;
+            let q = [d.dot(frame.x), d.dot(frame.y)];
+            if !inside_loop(q, &uv) {
+                return invalid("a point projects outside the patch contour");
+            }
+            Ok((q, d.dot(frame.n)))
+        })
+        .collect::<SplineResult<Vec<_>>>()?;
     let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
     for q in &uv {
         for d in 0..2 {
@@ -521,31 +560,41 @@ fn fit_round(all: &[(Station, bool)], spec: &MatchedSpec, level: usize, per_side
         }
         let grid = Grid::new(spans, lo, hi);
         let cell = grid.cell(0).max(grid.cell(1));
-        let fit = |tangent_scale| {
-            let heights = solve(&grid, &rows, cell, level, weighted, tangent_scale)?;
+        let fit = |scales| {
+            let heights = solve(&grid, &rows, cell, level, weighted, scales, &interior)?;
             let measured = achieved(&grid, &heights, &rows, &frame)?;
-            Ok::<_, SplineError>((heights, measured))
+            let point = interior.iter().try_fold(0.0_f64, |worst, &(q, height)| {
+                let [h, ..] = derivatives(&grid, &heights, q).ok_or_else(|| SplineError::Invalid("could not evaluate an interior point".into()))?;
+                Ok::<_, SplineError>(worst.max((h - height).abs()))
+            })?;
+            Ok::<_, SplineError>((heights, measured, point))
         };
-        let within = |[dev, ang, _, cur, _]: [f64; 5]| dev <= spec.tol && ang <= spec.angle_tol && cur <= spec.curvature_tol;
-        let (mut heights, mut measured) = fit(1.0)?;
-        // At the finest grid try a stronger tangent fit if position already passes.
-        // Accept it only if it still meets all three geometric tolerances.
+        let within =
+            |[dev, ang, _, cur, _]: [f64; 5], point: f64| dev <= spec.tol && ang <= spec.angle_tol && cur <= spec.curvature_tol && point <= spec.tol;
+        let (mut heights, mut measured, mut point) = fit([1.0, 1.0])?;
+        // Interior points compete with the boundary equations on the finest grid.
+        // Retry with more weight on the geometric constraints and less on fairing.
+        let retry = if interior.is_empty() {
+            (measured[0] <= spec.tol && measured[1] > spec.angle_tol).then_some([1.0, 2.0])
+        } else {
+            (!within(measured, point)).then_some([2.0, 4.0])
+        };
         if weighted
             && holds
             && measured_curvature
             && level == MAX_MATCHED_SPANS
-            && measured[0] <= spec.tol
-            && measured[1] > spec.angle_tol
-            && let Ok((retry, checked)) = fit(2.0)
-            && within(checked)
+            && let Some(scales) = retry
+            && let Ok((candidate, checked, gap)) = fit(scales)
+            && within(checked, gap)
         {
-            heights = retry;
+            heights = candidate;
             measured = checked;
+            point = gap;
         }
         let [dev, ang, ang_all, cur, cur_all] = measured;
-        let s = Shortfall { deviation: dev, angle: ang, curvature: cur };
+        let s = Shortfall { deviation: dev, angle: ang, curvature: cur, point };
         best = best.min(s);
-        if within(measured) && holds && measured_curvature {
+        if within(measured, point) && holds && measured_curvature {
             let surface = grid.surface(&heights, frame.o, frame.x, frame.y, frame.n)?;
             let fill = LoopFill {
                 surface,
@@ -565,6 +614,7 @@ fn fit_round(all: &[(Station, bool)], spec: &MatchedSpec, level: usize, per_side
                 normal_deviation_all: ang_all,
                 curvature_mismatch: cur,
                 curvature_mismatch_all: cur_all,
+                point_deviation: point,
                 spans,
                 stations: all.len(),
             })));

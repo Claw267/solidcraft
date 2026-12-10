@@ -161,6 +161,26 @@ fn a_hole_in_a_cylinder_is_filled_with_the_cylinder_to_the_second_order() {
 }
 
 #[test]
+fn patch_fits_an_interior_point_inside_its_contour() {
+    let corners = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(12.0, 0.0, 0.0), Vec3::new(12.0, 8.0, 0.0), Vec3::new(0.0, 8.0, 0.0)];
+    let mut stations = |k: usize, ts: &[f64]| {
+        let start = corners[k];
+        let end = corners[(k + 1) % corners.len()];
+        Ok(ts
+            .iter()
+            .map(|&t| Station { p: start + (end - start) * t, up: Vec3::Z, across: None, strength: 1.0, corner: t == 0.0, clash: false })
+            .collect())
+    };
+    let point = Vec3::new(6.0, 4.0, 0.3);
+    let fit = fill_matched_patch_through(4, &mut stations, &spec(), &[point]).unwrap();
+    let d = point - fit.fill.origin;
+    let [u, v] = fit.fill.axes.map(|axis| d.dot(axis));
+    assert!(fit.point_deviation <= TOL);
+    assert!((fit.fill.surface.eval(u, v).unwrap() - point).len() <= TOL);
+    assert!(fill_matched_patch_through(4, &mut stations, &spec(), &[Vec3::new(13.0, 4.0, 0.3)]).is_err());
+}
+
+#[test]
 fn hostile_matched_fills_are_refused() {
     let bad = MatchedSpec { tol: 0.0, ..spec() };
     assert!(fill_matched(6, &mut setback_hole(5.0, 8.0, true), &bad).is_err());
