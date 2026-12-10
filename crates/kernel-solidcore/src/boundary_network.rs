@@ -17,7 +17,6 @@ use solidcore_ops::network::{
 };
 use solidcore_record::brep::Brep;
 use solidcore_record::{Plane, Seg2, Vec2, Vec3};
-use solidcraft_geom::brep::eval::CurveEval;
 use solidcraft_geom::bspline::{HPoint, NurbsSurface};
 use solidcraft_geom::prelude::*;
 

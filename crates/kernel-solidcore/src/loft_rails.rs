@@ -116,7 +116,7 @@ pub(crate) fn edge_nurbs(record: &solidcore_record::brep::Brep, index: usize, fo
     // Lines and conics were already restricted when converted to NURBS.
     if matches!(edge.curve, Curve::Spline { .. } | Curve::RationalSpline { .. } | Curve::Polyline { .. }) {
         let [a, b] =
-            crate::route::curves::edge_curve_interval(edge).ok_or_else(|| KernelError::Invalid("a loft edge has no curve interval".into()))?;
+            solidcore_ops::label::edge_curve_interval(edge).ok_or_else(|| KernelError::Invalid("a loft edge has no curve interval".into()))?;
         let controls = curve.ctrl.iter().copied().map(hpoint).collect::<Vec<_>>();
         let (knots, ctrl) = solidcraft_geom::bspline::segment(curve.degree, &curve.knots, &controls, a, b)
             .map_err(|e| KernelError::Failed(format!("loft edge interval: {e}")))?;

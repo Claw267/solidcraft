@@ -10,8 +10,8 @@ keywords = ["cad", "nurbs", "b-spline"]
 categories = ["mathematics"]
 
 # Layers §3: a kernel-neutral crate depends on no kernel and no geometry crate. Its functions take
-# knots and parameters as plain numbers; its one dependency is `solidcore-numerics`, for the one-ulp
-# steps (`next_up`/`next_down`) its rim gap bound rounds outward with.
+# knots and parameters as plain numbers. The rim gap bound uses outward rounding from
+# `solidcore-numerics`, and the ordered solver uses faer for its bounded sparse factorization.
 [dependencies]
 faer = { version = "0.24.4", default-features = false, features = ["sparse-linalg"] }
 solidcore-numerics = { version = "0.1.0", path = "../solidcore-numerics" }
