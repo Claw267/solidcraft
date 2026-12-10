@@ -319,7 +319,7 @@ impl SparseNormal {
     fn solve(self, mut b: Vec<f64>) -> Result<Vec<f64>> {
         use faer::dyn_stack::{MemBuffer, MemStack};
         use faer::sparse::linalg::amd;
-        use faer::sparse::linalg::cholesky::{SymmetricOrdering, factorize_symbolic_cholesky};
+        use faer::sparse::linalg::cholesky::{factorize_symbolic_cholesky, SymmetricOrdering};
         use faer::sparse::{CreationError, FaerError, SparseColMat, Triplet};
         use faer::{Conj, MatMut, Par, Side};
 

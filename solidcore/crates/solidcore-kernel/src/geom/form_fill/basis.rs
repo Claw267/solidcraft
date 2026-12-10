@@ -283,20 +283,16 @@ mod tests {
         assert_eq!(basis.weights(), saved);
         assert!(basis.row([0.5, 0.3], [usize::MAX, 0], [false; 2]).is_err());
         assert!(basis.row([f64::NAN, 0.3], [0, 0], [false; 2]).is_err());
-        assert!(
-            basis
-                .apply(&points, &[(usize::MAX, 0, 1.)], |p| *p)
-                .is_err()
-        );
+        assert!(basis
+            .apply(&points, &[(usize::MAX, 0, 1.)], |p| *p)
+            .is_err());
         assert!(TensorBasis::new([usize::MAX, 1], [vec![], vec![]], vec![]).is_err());
-        assert!(
-            TensorBasis::new(
-                [1, 1],
-                [vec![0., 0., 1., 1.], vec![0., 0., 1., 1.]],
-                vec![1., 0., 1., 1.]
-            )
-            .is_err()
-        );
+        assert!(TensorBasis::new(
+            [1, 1],
+            [vec![0., 0., 1., 1.], vec![0., 0., 1., 1.]],
+            vec![1., 0., 1., 1.]
+        )
+        .is_err());
     }
 
     /// `apply` and `normal` as solidcore had them before the move, on its `Vec3`, kept verbatim

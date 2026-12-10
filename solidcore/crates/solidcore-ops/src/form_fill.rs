@@ -13,7 +13,7 @@ pub mod regularity;
 #[doc = "moved to solidcore-nurbs"]
 pub use solidcore_nurbs::form_fill::basis::TensorBasis;
 #[doc = "moved to solidcore-nurbs"]
-pub use solidcore_nurbs::form_fill::{CoonsNet, coons, guide_regularization};
+pub use solidcore_nurbs::form_fill::{coons, guide_regularization, CoonsNet};
 
 pub use kernel::rechart::Tensor;
 

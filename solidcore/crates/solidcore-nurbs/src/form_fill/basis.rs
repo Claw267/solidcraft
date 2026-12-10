@@ -1,7 +1,7 @@
 //! Fixed tensor weights and one-sided rational derivative rows for guided fitting.
 //! Knots and weights are validated once; applying a row visits only local controls.
 use super::{Refusal, Result};
-use crate::basis::{Side, binomial, local_basis_array};
+use crate::basis::{binomial, local_basis_array, Side};
 
 const OP: &str = "geom::form_fill::basis";
 const MAX_AXIS: usize = 2048;

@@ -2,11 +2,11 @@
 //! `solidcore-nurbs`' (moved there unchanged), under their old path. Their refusal is
 //! [`LinearSolveFailure`]; [`error`] is the kernel's `SolidError` for it
 //! (`NurbsFailure::LinearSolve`, operation `geom::ordered_solve`), as these solves gave before.
-use crate::SolidError;
 use crate::error::nurbs::{LinearSolveFailure, NurbsFailure};
+use crate::SolidError;
 
 pub use solidcore_nurbs::ordered_solve::{
-    Band, MAX_COORDINATES, MAX_SHARED_UNKNOWNS, MAX_SPARSE_COORDINATES, Normal,
+    Band, Normal, MAX_COORDINATES, MAX_SHARED_UNKNOWNS, MAX_SPARSE_COORDINATES,
 };
 
 const OP: &str = "geom::ordered_solve";
