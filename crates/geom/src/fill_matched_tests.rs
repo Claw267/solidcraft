@@ -247,3 +247,28 @@ fn a_setback_g2_fill_stays_under_its_planes() {
         assert!(over < 1e-3, "set back {s}: {over}");
     }
 }
+
+#[test]
+fn a_mixed_corner_fades_tangency_only_next_to_the_position_only_side() {
+    let square = [Vec3::ZERO, Vec3::X, Vec3::X + Vec3::Y, Vec3::Y];
+    let all: Vec<_> = (0..4)
+        .flat_map(|side| {
+            (0..20).map(move |i| {
+                let t = f64::from(i) / 20.0;
+                let start = square[side];
+                let end = square[(side + 1) % 4];
+                let across = (side < 2).then_some(Across { leave: Vec3::Y, normal: Vec3::Z, bend: Some(Vec3::ZERO), jet: None });
+                (Station { p: start + (end - start) * t, up: Vec3::Z, across, strength: 0.5, corner: i == 0, clash: false }, true)
+            })
+        })
+        .collect();
+    let frame = loop_frame(&square).unwrap();
+    let mixed = rows(&all, &frame, true).unwrap();
+    assert!((mixed[1].to_tangent_fade - 0.05).abs() < 1e-12);
+    assert!((mixed[39].to_tangent_fade - 0.05).abs() < 1e-12);
+    assert_eq!(fade(mixed[4].to_tangent_fade), 1.0);
+    assert_eq!(fade(mixed[19].to_tangent_fade), 1.0);
+    assert_eq!(fade(mixed[21].to_tangent_fade), 1.0);
+    assert!(mixed[1].curvature.is_some());
+    assert_eq!(rows(&all, &frame, false).unwrap()[1].to_tangent_fade, 1.0);
+}

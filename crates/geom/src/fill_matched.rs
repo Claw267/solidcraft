@@ -34,7 +34,9 @@
 //!   rows fade in over [`FADE_SHARE`] of the run from each corner to the next (a smoothstep of
 //!   the distance along the loop), a stretch of the loop's own, which finer grids then resolve,
 //!   and hold everywhere else. G1 rows fade likewise from a corner whose faces' tangent planes
-//!   disagree (`clash`), where no surface is G1 to both.
+//!   disagree (`clash`), where no surface is G1 to both. Trimmed patches also fade G1 rows near
+//!   corners between a matched side and a position-only side, where enforcing the tangent plane
+//!   up to the vertex can concentrate bending into a small part of the patch.
 //! - **Grids** of 4 to [`MAX_MATCHED_SPANS`] spans across the box's longer side are tried in turn,
 //!   with denser sampling when a grid's cells are finer than twice the stations' step: the first
 //!   whose surface is within `tol` of every station, whose normal is within `angle_tol` of the
@@ -165,36 +167,42 @@ fn fit_matched(
             })
             .collect()
     };
-    let mut per = 16usize;
-    let mut fit = sample(&(0..per).map(|i| i as f64 / per as f64).collect::<Vec<_>>())?;
+    let first_per = 16usize;
+    let initial = sample(&(0..first_per).map(|i| i as f64 / first_per as f64).collect::<Vec<_>>())?;
+    let mixed = weighted && initial.iter().flatten().any(|st| st.across.is_some()) && initial.iter().flatten().any(|st| st.across.is_none());
     let mut best = Shortfall::default();
-    let mut level = MIN_SPANS;
-    loop {
-        let check = sample(&(0..per).map(|i| (i as f64 + 0.5) / per as f64).collect::<Vec<_>>())?;
-        // The loop in order: fitted and checked stations alternating, side by side.
-        let mut all: Vec<(Station, bool)> = Vec::with_capacity(2 * per * sides);
-        for (f, c) in fit.iter().zip(&check) {
-            for (a, b) in f.iter().zip(c) {
-                all.push((*a, true));
-                all.push((*b, false));
+    // If the blended fit falls short, keep the original fit available for otherwise valid loops.
+    for blend_corners in [mixed, false].into_iter().take(if mixed { 2 } else { 1 }) {
+        let mut per = first_per;
+        let mut fit = initial.clone();
+        let mut level = MIN_SPANS;
+        loop {
+            let check = sample(&(0..per).map(|i| (i as f64 + 0.5) / per as f64).collect::<Vec<_>>())?;
+            // The loop in order: fitted and checked stations alternating, side by side.
+            let mut all: Vec<(Station, bool)> = Vec::with_capacity(2 * per * sides);
+            for (f, c) in fit.iter().zip(&check) {
+                for (a, b) in f.iter().zip(c) {
+                    all.push((*a, true));
+                    all.push((*b, false));
+                }
             }
-        }
-        match fit_round(&all, spec, level, 2 * per, weighted, points)? {
-            Round::Done(fill) => return Ok(*fill),
-            Round::Denser(s, at) => {
-                best = best.min(s);
-                level = at;
+            match fit_round(&all, spec, level, 2 * per, weighted, blend_corners, points)? {
+                Round::Done(fill) => return Ok(*fill),
+                Round::Denser(s, at) => {
+                    best = best.min(s);
+                    level = at;
+                }
+                Round::Exhausted(s) => {
+                    best = best.min(s);
+                    break;
+                }
             }
-            Round::Exhausted(s) => {
-                best = best.min(s);
+            if all.len() * 2 > MAX_LOOP_POINTS {
                 break;
             }
+            fit = fit.iter().zip(&check).map(|(f, c)| f.iter().zip(c).flat_map(|(a, b)| [*a, *b]).collect()).collect();
+            per *= 2;
         }
-        if all.len() * 2 > MAX_LOOP_POINTS {
-            break;
-        }
-        fit = fit.iter().zip(&check).map(|(f, c)| f.iter().zip(c).flat_map(|(a, b)| [*a, *b]).collect()).collect();
-        per *= 2;
     }
     let mut why = format!(
         "filling this loop with one surface meeting its neighbours: the closest fit stays {:e} off the loop (tolerance {:e}), turns {:.4}° from \
@@ -267,11 +275,12 @@ struct Row {
     /// corner, ½ midway; 1 with no corner).
     to_corner: f64,
     to_clash: f64,
+    to_tangent_fade: f64,
     corner: bool,
 }
 
 /// The stations in the plane `f`'s terms, with their distances to the corners along the loop.
-fn rows(all: &[(Station, bool)], f: &LoopFrame) -> SplineResult<Vec<Row>> {
+fn rows(all: &[(Station, bool)], f: &LoopFrame, blend_corners: bool) -> SplineResult<Vec<Row>> {
     let m = all.len();
     // Arc length along the loop (chords), and where its corners are.
     let mut s = vec![0.0f64; m + 1];
@@ -289,6 +298,35 @@ fn rows(all: &[(Station, bool)], f: &LoopFrame) -> SplineResult<Vec<Row>> {
     let at = |k: usize| s.get(k).copied().unwrap_or(0.0);
     let corners: Vec<f64> = (0..m).filter(|&k| all.get(k).is_some_and(|(st, _)| st.corner)).map(at).collect();
     let clashes: Vec<f64> = (0..m).filter(|&k| all.get(k).is_some_and(|(st, _)| st.clash)).map(at).collect();
+    let corner_kinds: Vec<_> = all
+        .iter()
+        .enumerate()
+        .filter(|(_, (st, _))| blend_corners && st.corner)
+        .filter_map(|(k, _)| {
+            let before = all.get((k + m - 1) % m)?.0.across.is_some();
+            let after = all.get((k + 1) % m)?.0.across.is_some();
+            Some((at(k), before != after))
+        })
+        .collect();
+    let mixed_corner_share = |x: f64| {
+        let count = corner_kinds.len();
+        if count < 2 {
+            return 1.0;
+        }
+        let next = corner_kinds.partition_point(|(q, _)| *q <= x);
+        let (Some(&(start, mixed_start)), Some(&(end, mixed_end))) = (corner_kinds.get((next + count - 1) % count), corner_kinds.get(next % count))
+        else {
+            return 1.0;
+        };
+        let run = (end - start).rem_euclid(total);
+        if run <= 0.0 {
+            return 1.0;
+        }
+        let back = (x - start).rem_euclid(total);
+        let start_share = if mixed_start { back / run } else { 1.0 };
+        let end_share = if mixed_end { (run - back) / run } else { 1.0 };
+        start_share.min(end_share)
+    };
     let share = |list: &[f64], x: f64| {
         if list.is_empty() {
             return 1.0;
@@ -319,6 +357,7 @@ fn rows(all: &[(Station, bool)], f: &LoopFrame) -> SplineResult<Vec<Row>> {
                 curvature = Some(([w.dot(f.x), w.dot(f.y)], kappa / c, kappa));
             }
         }
+        let to_clash = share(&clashes, at(k));
         out.push(Row {
             q,
             h: d.dot(f.n),
@@ -327,7 +366,8 @@ fn rows(all: &[(Station, bool)], f: &LoopFrame) -> SplineResult<Vec<Row>> {
             curvature,
             continuation: st.across.map(|a| ([a.leave.dot(f.x), a.leave.dot(f.y)], st.strength)),
             to_corner: share(&corners, at(k)),
-            to_clash: share(&clashes, at(k)),
+            to_clash,
+            to_tangent_fade: to_clash.min(mixed_corner_share(at(k))),
             corner: st.corner,
         });
     }
@@ -406,7 +446,7 @@ fn solve(grid: &Grid, rows: &[Row], cell: f64, level: usize, weighted: bool, sca
             continue;
         }
         if let Some((g, _)) = row.gradient {
-            let w = tangent_weight * cell * fade(row.to_clash);
+            let w = tangent_weight * cell * fade(row.to_tangent_fade);
             if w > 0.0 {
                 add(&terms([1, 0], 1.0)?, g[0], w, &mut band, &mut rhs);
                 add(&terms([0, 1], 1.0)?, g[1], w, &mut band, &mut rhs);
@@ -479,7 +519,7 @@ fn achieved(grid: &Grid, heights: &[f64], rows: &[Row], f: &LoopFrame) -> Spline
         if let Some((_, nn)) = row.gradient {
             let a = normal.dot(nn).clamp(-1.0, 1.0).det_acos();
             ang_all = ang_all.max(a);
-            if row.to_clash >= reach {
+            if row.to_tangent_fade >= reach {
                 ang = ang.max(a);
             }
         }
@@ -500,11 +540,20 @@ fn achieved(grid: &Grid, heights: &[f64], rows: &[Row], f: &LoopFrame) -> Spline
 }
 
 /// One round: the grids from `level` up, on these stations.
-fn fit_round(all: &[(Station, bool)], spec: &MatchedSpec, level: usize, per_side: usize, weighted: bool, points: &[Vec3]) -> SplineResult<Round> {
+fn fit_round(
+    all: &[(Station, bool)],
+    spec: &MatchedSpec,
+    level: usize,
+    per_side: usize,
+    weighted: bool,
+    blend_corners: bool,
+    points: &[Vec3],
+) -> SplineResult<Round> {
     let fitted: Vec<Vec3> = all.iter().filter(|(_, f)| *f).map(|(s, _)| s.p).collect();
     let frame = loop_frame(&fitted)?;
     let rim_points: Vec<Vec3> = all.iter().map(|(s, _)| s.p).collect();
-    let rows = rows(all, &frame)?;
+    let rows = rows(all, &frame, blend_corners)?;
+    let mixed_tangency = rows.iter().any(|r| r.gradient.is_some() && r.to_tangent_fade < r.to_clash && r.to_tangent_fade < FADE_SHARE);
     let measured_curvature = !weighted
         || rows.chunks(per_side).all(|side| {
             !side.iter().any(|r| r.curvature.is_some())
@@ -572,9 +621,9 @@ fn fit_round(all: &[(Station, bool)], spec: &MatchedSpec, level: usize, per_side
         let within =
             |[dev, ang, _, cur, _]: [f64; 5], point: f64| dev <= spec.tol && ang <= spec.angle_tol && cur <= spec.curvature_tol && point <= spec.tol;
         let (mut heights, mut measured, mut point) = fit([1.0, 1.0])?;
-        // Interior points compete with the boundary equations on the finest grid.
-        // Retry with more weight on the geometric constraints and less on fairing.
-        let retry = if interior.is_empty() {
+        // Retry on the finest grid with more weight on the geometric constraints. Interior
+        // points and mixed-continuity corner transitions can also leave curvature short.
+        let retry = if interior.is_empty() && !mixed_tangency {
             (measured[0] <= spec.tol && measured[1] > spec.angle_tol).then_some([1.0, 2.0])
         } else {
             (!within(measured, point)).then_some([2.0, 4.0])
