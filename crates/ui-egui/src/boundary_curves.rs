@@ -262,7 +262,11 @@ fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody, i: usize) -> b
         _ => return false,
     };
     let orders = if patch { crate::dialogs_surface::patch_orders() } else { crate::dialogs_surface::boundary_orders() };
-    let tip = if patch { crate::dialogs_surface::patch_continuity_tip() } else { crate::dialogs_surface::continuity_tip(&orders) };
+    let tip = if patch {
+        crate::dialogs_surface::patch_continuity_tip()
+    } else {
+        crate::dialogs_surface::continuity_help(crate::dialogs_surface::levels(&orders), None)
+    };
     let mut labels: Vec<_> = orders.iter().map(|g| g.label_id()).collect();
     if patch {
         labels.insert(0, "app_bar.default");

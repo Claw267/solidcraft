@@ -53,9 +53,16 @@ feature that produces that body, and become visible when it returns.
 ## Link several configurations from one file
 
 `component.insert_design` accepts `configuration` as a row name or row id. Each linked
-component can select a different row from the same source file. Select the row through command
-parameters; the Insert Design dialog does not yet include a configuration picker. A bolt design
-with rows `M6x20` and `M6x30` can supply both sizes in one assembly:
+component can select a different row from the same source file. After you confirm the
+**Insert Design** options, the configuration picker offers any rows saved in the source file.
+It starts on the row that was active when the file was saved, or **Saved state** when no row
+was active. Choose **Saved state** to follow the file's saved state. Files with no saved rows
+insert directly. The list comes from the saved file, including when that design is open in
+another tab with unsaved changes. Selecting a row applies it to the inserted component.
+**Cancel** closes the picker.
+
+Scripts can select a row directly with the `configuration` parameter. The following commands
+insert two bolts from the same design using the `M6x20` and `M6x30` rows.
 
 ```json
 {"command":"component.insert_design","params":{"path":"bolt.sc","name":"Short bolt","configuration":"M6x20"}}
@@ -76,6 +83,10 @@ keep this behavior. With `reuse: true`, insertion shares a linked component only
 file and selected row match. A link following the saved state does not share a definition
 with a link selecting a row explicitly, even if both currently show the same shape.
 
+To change a linked placement's configuration, right-click the placement in the Browser and
+choose **Component > Change Configuration…**. The picker starts with that placement's linked configuration.
+Only the chosen placement changes.
+
 `component.relink` also accepts `configuration`. Supply `occurrence` to change only one
 direct placement when a linked component has several placements. Use the component and
 occurrence ids returned by insertion; for example, if they are 7 and 12:
@@ -95,7 +106,7 @@ an inner linked component separately inside each occurrence of a repeated subass
 Edit in Place opens a configured link's source design on the link's selected configuration row,
 and shows that configuration in the Browser banner. On Finish Edit, if Edit in Place switched
 away from another saved row, it restores that original row before saving so links following the
-saved state stay unchanged.
+saved state keep that row selected while still picking up shared edits.
 
 ## Component and face appearances
 
@@ -216,3 +227,10 @@ analytic offset boundary identities and qualified adaptive whole-profile referen
 holes. Older designs upgrade on opening without
 changing their existing configuration values. Older SolidCraft versions must be updated to
 open newly saved designs.
+
+A successful `config.row` returns the whole table, as `config.table` does. A
+script that adds many rows can pass `"reply": "short"` to get a compact
+acknowledgment instead, whose size does not grow with the table: `id`, `name`,
+zero-based `index` (null after deletion), `deleted`, `row_count`, and `active`.
+The table supports at most 2,000 rows, including the initial Default row; a
+row past that is refused before anything changes.

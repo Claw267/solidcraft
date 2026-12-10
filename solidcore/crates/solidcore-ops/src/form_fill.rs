@@ -1,4 +1,6 @@
-//! Portable controls for compatible homogeneous Coons blending.
+//! Portable controls for compatible homogeneous Coons blending and quad-cap fill charts. The Coons
+//! blend, its tensor basis, the fairing weight and the linkage jets moved to solidcore-nurbs
+//! (`solidcore_nurbs::form_fill`), which these paths re-export.
 use solidcore::geom::form_fill as kernel;
 use solidcore_convert::record_vec3;
 use solidcore_record::Vec3;
@@ -8,42 +10,10 @@ pub mod quad_cap;
 pub mod rechart;
 pub mod regularity;
 
-/// Fairing weight for a fill constrained by these guide points.
-pub fn guide_regularization(
-    controls: impl Iterator<Item = Vec3>,
-    guides: &[Vec3],
-    tolerance: f64,
-) -> f64 {
-    kernel::guide_regularization(
-        controls.map(solidcore_convert::vec3),
-        guides.iter().copied().map(solidcore_convert::vec3),
-        tolerance,
-    )
-}
-
-/// Cartesian controls and their separately retained homogeneous weights.
-pub struct CoonsNet {
-    /// U-varying-fastest controls.
-    pub points: Vec<Vec3>,
-    /// Positive weights.
-    pub weights: Vec<f64>,
-    /// Whether any weight differs from one.
-    pub rational: bool,
-}
-
-/// Blend compatible directed rows without fitting or changing their parameters.
-pub fn coons(
-    degree: [usize; 2],
-    knots: [&[f64]; 2],
-    sides: [&[[f64; 4]]; 4],
-) -> solidcore::Result<CoonsNet> {
-    let net = kernel::coons(degree, knots, sides)?;
-    Ok(CoonsNet {
-        points: net.points.into_iter().map(record_vec3).collect(),
-        weights: net.weights,
-        rational: net.rational,
-    })
-}
+#[doc = "moved to solidcore-nurbs"]
+pub use solidcore_nurbs::form_fill::basis::TensorBasis;
+#[doc = "moved to solidcore-nurbs"]
+pub use solidcore_nurbs::form_fill::{CoonsNet, coons, guide_regularization};
 
 pub use kernel::rechart::Tensor;
 
@@ -67,7 +37,7 @@ pub fn triangle_parameters(
 
 /// Immutable validated rational tensor basis; solve coordinates remain separate.
 #[derive(Clone, Debug)]
-pub struct TensorBasis(kernel::basis::TensorBasis);
+pub struct GuidedTensorBasis(kernel::basis::TensorBasis);
 
 /// A frozen tensor row for normal curvature perpendicular to a patch side.
 pub struct TransverseRow {
@@ -81,7 +51,7 @@ pub struct TransverseRow {
     pub curvature: f64,
 }
 
-impl TensorBasis {
+impl GuidedTensorBasis {
     /// Validate and retain knots and fixed weights once per guided patch.
     pub fn new(
         degree: [usize; 2],
