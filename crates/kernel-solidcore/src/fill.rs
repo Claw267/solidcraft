@@ -153,11 +153,13 @@ pub struct PatchSpec {
     /// G1/G2 neighbours' normals face) on control points clear of the loop, so the loop and the
     /// conditions across it do not move. A general fill needs a G1 or G2 edge to crown.
     pub crown: f64,
+    /// Require one face for the contour. Internal callers may still accept a quilt.
+    pub single_face: bool,
 }
 
 impl Default for PatchSpec {
     fn default() -> PatchSpec {
-        PatchSpec { continuity: Continuity::G0, edges: Vec::new(), strengths: Vec::new(), points: Vec::new(), crown: 0.0 }
+        PatchSpec { continuity: Continuity::G0, edges: Vec::new(), strengths: Vec::new(), points: Vec::new(), crown: 0.0, single_face: false }
     }
 }
 
@@ -396,31 +398,41 @@ fn general_fill(
     let corner_turn = CORNER_TURN_DEG.to_radians();
     let trimmed = if spec.crown == 0.0
         && chain.len() == pieces.len()
-        && orders.iter().any(|&order| order != Continuity::G0)
+        && (orders.iter().any(|&order| order != Continuity::G0) || (spec.single_face && !spec.points.is_empty()))
         && orders.iter().all(|&order| continuity_order(order) <= 2)
         && solidcraft_geom::fill_iso::needs_trimmed_face(&edges, corner_turn)
     {
         match trimmed_fill(body, record, chain, &scales, spec, &mut across) {
             Ok((patch, report, target)) if report.jumps[2] <= target => return Ok((patch, report)),
-            Ok((patch, report, _)) => Some((patch, report)),
-            Err(error) => {
-                log::debug!("patch: using the isoparametric fill after the trimmed fit failed: {error}");
-                None
-            }
+            trial => Some(trial),
         }
     } else {
         None
     };
-    let spec = IsoSpec { tol: face_tolerance(body), angle_tol, crown: spec.crown, corner_turn, points: &spec.points, strengths: &scales };
-    let fill = solidcraft_geom::fill_iso::iso_fill(&edges, &mut across, &spec).map_err(spline_error)?;
+    let iso_spec = IsoSpec { tol: face_tolerance(body), angle_tol, crown: spec.crown, corner_turn, points: &spec.points, strengths: &scales };
+    let fill = solidcraft_geom::fill_iso::iso_fill(&edges, &mut across, &iso_spec).map_err(spline_error)?;
     let a = fill.achieved;
     // The existing fill can accept a residual G2 mismatch after refinement. When a regular
     // trimmed face already meets the position and tangent tolerances, prefer it if its worst
     // measured transverse curvature mismatch is no greater than the existing fill's.
-    if let Some((patch, report)) = trimmed
-        && report.jumps[2] <= a.jumps[2]
-    {
-        return Ok((patch, report));
+    match trimmed {
+        Some(Ok((patch, report, _))) if report.jumps[2] <= a.jumps[2] => return Ok((patch, report)),
+        trial if spec.single_face && fill.patches.len() > 1 => {
+            let reason = match trial {
+                Some(Ok((_, report, _))) => format!(
+                    "curvature mismatch on the trimmed face was {:.3e} mm⁻¹ against {:.3e} mm⁻¹ on the multi-face fit",
+                    report.jumps[2], a.jumps[2]
+                ),
+                Some(Err(error)) => error.to_string(),
+                None => "the trimmed solver does not support this combination of boundary constraints".into(),
+            };
+            return Err(KernelError::Invalid(format!(
+                "cannot build this patch as a single face (the solver produced {} faces): {reason}",
+                fill.patches.len()
+            )));
+        }
+        Some(Err(error)) => log::debug!("patch: using the isoparametric fill after the trimmed fit failed: {error}"),
+        _ => {}
     }
     let made = quilt_body(body, record, &pieces, &fill, face_tolerance(body))?;
     refuse_flat_corners(&made)?;
@@ -496,12 +508,17 @@ fn trimmed_fill(
             .collect()
     };
     let tol = face_tolerance(body);
-    let graph = if spec.points.is_empty() {
-        solidcraft_geom::fill_matched::fill_matched_patch(n, &mut stations, &MatchedSpec { tol, angle_tol, curvature_tol: f64::MAX }).ok()
-    } else {
-        None
+    let target = angle_tol / solidcraft_geom::fill_iso::turn(1.0, 2, size);
+    let build = |surface, ccw, pcurves: &Pcurves, mut report: PatchReport| {
+        let patch = patch_body(body, record, chain, surface, ccw, pcurves, tol)?;
+        if patch.face_count() != 1 || patch.edge_count() != chain.len() {
+            return Err(fail("the trim did not retain one face and all contour edges"));
+        }
+        report.general = true;
+        report.normal_excess_deg = report.normal_deviation_deg;
+        Ok((patch, report, target))
     };
-    let (surface, ccw, projection, mut report) = if let Some(graph) = graph {
+    let project = |graph: solidcraft_geom::fill_matched::MatchedFill| {
         // A height field of a simple projected loop cannot fold in that direction. Its
         // pcurves are exact projections of the original 3D contour curves.
         let projection = Projection { origin: graph.fill.origin, axes: graph.fill.axes };
@@ -512,28 +529,48 @@ fn trimmed_fill(
             ..PatchReport::default()
         };
         report.jumps[2] = graph.curvature_mismatch;
-        (crate::surfaces::spline_surface(&graph.fill.surface), graph.fill.counter_clockwise, Some(projection), report)
-    } else {
-        let fit = fill_general(n, &mut stations, &FillSpec { tol, angle_tol, curvature_tol: f64::MAX, crown: 0.0, points: &spec.points })
-            .map_err(spline_error)?;
-        let mut report = PatchReport {
-            gap: fit.deviation,
-            normal_deviation_deg: fit.normal_deviation.to_degrees(),
-            normal_deviation_all_deg: fit.normal_deviation_all.to_degrees(),
-            point_gap: fit.point_deviation,
-            ..PatchReport::default()
-        };
-        report.jumps[2] = fit.curvature_mismatch;
-        (crate::surfaces::spline_surface(&fit.surface), fit.counter_clockwise, None, report)
+        build(crate::surfaces::spline_surface(&graph.fill.surface), graph.fill.counter_clockwise, &Pcurves::Projected(&projection), report)
     };
-    let pcurves = projection.as_ref().map_or(Pcurves::Computed, Pcurves::Projected);
-    let patch = patch_body(body, record, chain, surface, ccw, &pcurves, tol)?;
-    if patch.face_count() != 1 || patch.edge_count() != chain.len() {
-        return Err(fail("the trim did not retain one face and all contour edges"));
+    let mut projected = None;
+    if spec.points.is_empty() {
+        let mut fit = |curvature_tol| {
+            solidcraft_geom::fill_matched::fill_matched_patch(n, &mut stations, &MatchedSpec { tol, angle_tol, curvature_tol })
+                .map_err(spline_error)
+                .and_then(&project)
+        };
+        match fit(f64::MAX) {
+            Ok((patch, report, target)) if !spec.single_face || report.jumps[2] <= target => return Ok((patch, report, target)),
+            rough => {
+                if rough.is_ok()
+                    && let Ok(refined) = fit(target)
+                {
+                    return Ok(refined);
+                }
+                projected = Some(rough);
+            }
+        }
     }
-    report.general = true;
-    report.normal_excess_deg = report.normal_deviation_deg;
-    Ok((patch, report, angle_tol / solidcraft_geom::fill_iso::turn(1.0, 2, size)))
+    // A projected surface can be limited by its plane or fail to build its trim. Try the
+    // free parametrization using exactly the same stations and the existing curvature target.
+    let curvature_tol = if projected.as_ref().is_some_and(Result::is_ok) { target } else { f64::MAX };
+    let free = fill_general(n, &mut stations, &FillSpec { tol, angle_tol, curvature_tol, crown: 0.0, points: &spec.points })
+        .map_err(spline_error)
+        .and_then(|fit| {
+            let mut report = PatchReport {
+                gap: fit.deviation,
+                normal_deviation_deg: fit.normal_deviation.to_degrees(),
+                normal_deviation_all_deg: fit.normal_deviation_all.to_degrees(),
+                point_gap: fit.point_deviation,
+                ..PatchReport::default()
+            };
+            report.jumps[2] = fit.curvature_mismatch;
+            build(crate::surfaces::spline_surface(&fit.surface), fit.counter_clockwise, &Pcurves::Computed, report)
+        });
+    match (projected, free) {
+        (Some(Ok(projected)), Err(_)) => Ok(projected),
+        (Some(Err(projected)), Err(free)) => Err(fail(&format!("projected fit: {projected}; free fit: {free}"))),
+        (_, free) => free,
+    }
 }
 
 /// Refuses a general fill with a flat corner: a corner of one of its patches where the surface's

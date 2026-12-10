@@ -153,6 +153,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                         .collect::<Result<_>>()?,
                     points: crate::plain(points),
                     crown: *crown,
+                    single_face: *single_face,
                 };
                 // The loop's picks may also lie on the other surfaces (#23659): the kernel sews
                 // the ones they lie on to the named body for the fill.

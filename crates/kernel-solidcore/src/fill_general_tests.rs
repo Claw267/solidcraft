@@ -306,6 +306,22 @@ fn patch_fits_an_interior_curve_without_moving_the_rim() {
 }
 
 #[test]
+fn a_planar_pentagon_with_an_interior_point_keeps_one_face() {
+    let rim: Vec<_> = (0..5).map(|k| Vec2::from_angle(f64::from(k) * std::f64::consts::TAU / 5.0) * 10.0).collect();
+    let prism = extrude(&Plane::XY, &[Region2 { outer: Loop2::polygon(&rim), holes: vec![] }], 0.0, 20.0).unwrap().pop().unwrap();
+    let top = Vec3::new(0.0, 0.0, 20.0);
+    let (_, open) = crate::unstitch(&prism, &[top]).unwrap();
+    let open = open.unwrap();
+    let picks: Vec<_> = (0..5).map(|k| rim[k].lerp(rim[(k + 1) % 5], 0.5).extend(top.z)).collect();
+    let spec = PatchSpec { points: vec![top], single_face: true, ..PatchSpec::default() };
+    let (patch, report) = patch_edges_report(&open, &picks, &spec).unwrap();
+    assert_eq!((patch.face_count(), patch.edge_count()), (1, 5));
+    assert!(report.point_gap <= face_tolerance(&open));
+    let sealed = stitch(&[&open, &patch], 0.0).unwrap();
+    assert!(!sealed.is_surface());
+}
+
+#[test]
 fn a_hexagonal_rim_fills_through_a_point_and_g1_to_walls_meeting_at_angles_holds_away_from_the_corners() {
     // A hexagonal prism's top cut by a sideways cylinder: six walls meeting at 120°.
     let corners: Vec<Vec2> = (0..6).map(|k| Vec2::from_angle(0.3 + k as f64 * std::f64::consts::TAU / 6.0) * 20.0).collect();
