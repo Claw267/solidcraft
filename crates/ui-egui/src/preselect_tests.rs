@@ -4626,7 +4626,7 @@ fn patch_dialog_takes_continuity_and_points_and_brings_them_back() {
     // Edit Feature: G1 again, and the point (on no face) kept as it was.
     let mut back = crate::dialogs::for_feature(&app, fid, None).unwrap();
     let restored_pick = back.inputs[0].items[0].clone();
-    let Kind::Surface(crate::dialogs_surface::Surf::Patch { continuity, edges }) = &mut back.kind else { panic!("expected Patch") };
+    let Kind::Surface(crate::dialogs_surface::Surf::Patch { continuity, edges, .. }) = &mut back.kind else { panic!("expected Patch") };
     assert_eq!((*continuity, crate::boundary_curves::edge_order(edges, 0, &restored_pick)), (G1, Some(G1)));
     *continuity = G0;
     let (_, p) = apply_commands(&app, &back).unwrap().remove(0);
@@ -4634,7 +4634,7 @@ fn patch_dialog_takes_continuity_and_points_and_brings_them_back() {
     assert_eq!(p["params"]["continuity"]["edges"][0]["g"], "g1");
     assert_eq!(p["params"]["continuity"]["edges"][0]["strength"], "0.5");
     assert_eq!(p["params"]["points"], json!([[0.0, 0.0, 36.0]]));
-    let Kind::Surface(crate::dialogs_surface::Surf::Patch { continuity, edges }) = &mut back.kind else { panic!("expected Patch") };
+    let Kind::Surface(crate::dialogs_surface::Surf::Patch { continuity, edges, .. }) = &mut back.kind else { panic!("expected Patch") };
     *continuity = G1;
     crate::boundary_curves::set(edges, 0, &[&restored_pick], Some(G0), String::new());
     assert_eq!(apply_commands(&app, &back).unwrap()[0].1["params"]["continuity"]["edges"][0]["g"], "g0");
@@ -4690,7 +4690,7 @@ fn patch_dialog_sets_a_continuity_per_edge() {
     let Kind::Surface(crate::dialogs_surface::Surf::Patch { edges: own, .. }) = &mut d.kind else { panic!("{:?}", d.kind) };
     crate::boundary_curves::set(own, 0, &[&edges[0]], Some(solidcraft_engine::kernel::Continuity::G1), String::new());
     let d = h.app.dialog.as_ref().unwrap();
-    let Kind::Surface(crate::dialogs_surface::Surf::Patch { continuity, edges: own }) = &d.kind else { panic!("{:?}", d.kind) };
+    let Kind::Surface(crate::dialogs_surface::Surf::Patch { continuity, edges: own, .. }) = &d.kind else { panic!("{:?}", d.kind) };
     assert_eq!(*continuity, solidcraft_engine::kernel::Continuity::G0, "the Continuity row is left as it was");
     assert_eq!(crate::boundary_curves::edge_order(own, 0, &edges[0]), Some(solidcraft_engine::kernel::Continuity::G1));
     let (id, p) = apply_commands(&h.app, d).unwrap().remove(0);
@@ -4713,6 +4713,34 @@ fn patch_dialog_sets_a_continuity_per_edge() {
     }
     let (_, p) = apply_commands(&h.app, &d).unwrap().remove(0);
     assert!(p["params"].get("continuity").is_none() && p.get("continuity").is_none(), "{p}");
+}
+
+#[test]
+fn patch_dialog_restores_numbered_groups_and_split() {
+    let (steps, rim) = cup();
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    for step in &steps {
+        h.app.run(step["command"].as_str().unwrap(), step["params"].clone()).unwrap();
+    }
+    let picks = rim(&h.app);
+    let Sel::Edge { body, .. } = &picks[0] else { panic!("rim has no edges") };
+    let edges: Vec<_> = picks
+        .iter()
+        .filter_map(|edge| match edge {
+            Sel::Edge { point, .. } => Some(json!([point.x, point.y, point.z])),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(edges.len(), 4);
+    let groups = json!([7, 6, 6, 1]);
+    let splits = json!([{"edge": edges[0], "fraction": 0.4, "group": 8, "g": "g0"}]);
+    h.app.run("surface.patch", json!({"edges":edges, "body":body, "groups": groups, "splits":splits})).unwrap();
+    let feature = h.app.session.doc.features.last().unwrap();
+    let back = crate::dialogs::for_feature(&h.app, feature.id, None).unwrap();
+    let (_, command) = apply_commands(&h.app, &back).unwrap().remove(0);
+    assert_eq!(command["groups"], groups);
+    assert_eq!(command["splits"], splits);
 }
 
 #[test]

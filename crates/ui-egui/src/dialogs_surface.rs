@@ -169,6 +169,8 @@ crate::dialog_descriptor::dialog_descriptors! {
             Patch {
                 continuity: Continuity,
                 edges: Vec<crate::boundary_curves::CurveSetting>,
+                groups: Vec<(Vec3, u32)>,
+                splits: Vec<solidcraft_engine::doc::PatchSplit>,
             },
             RefinedWeld,
             Unstitch,
@@ -517,7 +519,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         "surface.loft" => Surf::Loft { rail_fit: 0, continuity: [Continuity::G0; 2], crown: [0.0; 2], adapt_guide: false },
         "surface.blend" => Surf::Blend { continuity: [Continuity::G1; 2], bulge: [0.0, 0.0], stitch: false },
         "surface.boundary" => Surf::Boundary { continuity: Continuity::G1, join: false, curves: Vec::new() },
-        "surface.patch" => Surf::Patch { continuity: Continuity::G0, edges: Vec::new() },
+        "surface.patch" => Surf::Patch { continuity: Continuity::G0, edges: Vec::new(), groups: Vec::new(), splits: Vec::new() },
         "form.refined_weld" => Surf::RefinedWeld,
         "surface.unstitch" => Surf::Unstitch,
         "surface.reverse_normal" => Surf::ReverseNormal,
@@ -1193,7 +1195,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
                 }
             }
         }
-        Surf::Patch { continuity, edges: edge_settings } => {
+        Surf::Patch { continuity, edges: edge_settings, groups, splits } => {
             need(0, "a boundary (sketch profiles, a loop of 3D curves or a loop of edges)")?;
             let picks = items(inputs, 0);
             let profiles: Vec<(u64, usize)> = picks.profiles();
@@ -1210,6 +1212,12 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
                 let edges: Vec<Value> = picks.edge_points().into_iter().map(pt).collect();
                 let body = picks.iter().find_map(|x| if let Sel::Edge { body, .. } = x { Some(body.clone()) } else { None });
                 let mut p = json!({"edges": edges, "body": body});
+                if !groups.is_empty() {
+                    p["groups"] = json!(crate::boundary_curves::patch_numbers(picks, groups, splits));
+                }
+                if !splits.is_empty() {
+                    p["splits"] = json!(splits);
+                }
                 let mut orders = extra
                     .get("continuity")
                     .and_then(|v| serde_json::from_value::<solidcraft_engine::doc::PatchContinuity>(v.clone()).ok())
@@ -1769,7 +1777,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
             // to an edge the patch found when closing its loop.
             let mut retained = solidcraft_engine::doc::PatchContinuity::default();
             let mut edge_settings = Vec::new();
-            for entry in &continuity.edges {
+            for entry in continuity.grouped_edges(edges) {
                 let found = sels.iter().find(|sel| matches!(sel, Sel::Edge { point, .. } if *point == entry.edge.0)).or_else(|| {
                     let Sel::Edge { body, index, .. } = crate::dialogs::edge_sel(s, entry.edge.0)? else { return None };
                     sels.iter().find(|pick| matches!(pick, Sel::Edge { body: b, index: j, .. } if *b == body && *j == index))
@@ -1783,7 +1791,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
                         entry.strength.as_ref().map_or_else(String::new, |strength| strength.as_str().to_owned()),
                     );
                 } else {
-                    retained.edges.push(entry.clone());
+                    retained.edges.push(entry);
                 }
             }
             if !retained.edges.is_empty() {
@@ -1792,7 +1800,8 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
             if through.len() != points.len() {
                 extra.insert("points".into(), json!(points.iter().map(|p| pt(p.0)).collect::<Vec<_>>()));
             }
-            let k = Surf::Patch { continuity: continuity.all, edges: edge_settings };
+            let groups = edges.iter().zip(&continuity.groups).map(|(edge, &number)| (edge.0, number)).collect();
+            let k = Surf::Patch { continuity: continuity.all, edges: edge_settings, groups, splits: continuity.splits.clone() };
             let mut ins = inputs(&k);
             let guides = crate::dialogs_sweep::rail_sels(rails, s.active_sketch);
             for (input, picks) in ins.iter_mut().zip([sels, through].into_iter().chain(guides)) {

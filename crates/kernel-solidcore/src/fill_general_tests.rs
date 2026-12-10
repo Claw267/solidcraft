@@ -377,6 +377,12 @@ fn per_edge_continuity_and_hostile_specs() {
     let (weighted, weighted_report) = patch_edges_report(&open, &rim, &scaled).unwrap();
     assert!(weighted_report.normal_excess_deg <= PATCH_ANGLE_TOL_DEG);
     assert_ne!(measure(&weighted).unwrap().area, measure(&fill).unwrap().area);
+    let split =
+        PatchSpec { splits: vec![crate::PatchSplit { edge: rim[2], fraction: 0.4, continuity: Continuity::G2, strength: 0.5 }], ..scaled.clone() };
+    let (divided, divided_report) = patch_edges_report(&open, &rim, &split).unwrap();
+    assert_eq!(divided.face_count(), weighted.face_count());
+    assert_eq!(divided.edge_count(), weighted.edge_count());
+    assert_eq!(divided_report, weighted_report);
     assert!(patch_edges_report(&open, &rim, &PatchSpec { strengths: vec![(rim[2], f64::NAN)], ..scaled }).is_err());
     let bad = |spec: PatchSpec| patch_edges_report(&open, &rim, &spec).is_err();
     let g1 = PatchSpec { continuity: Continuity::G1, ..PatchSpec::default() };

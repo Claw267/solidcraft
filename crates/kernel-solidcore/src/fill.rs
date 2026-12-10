@@ -137,6 +137,15 @@ fn spline_error(e: SplineError) -> KernelError {
     }
 }
 
+/// A break in a patch constraint along an edge, at a fraction of its native parameter interval.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PatchSplit {
+    pub edge: Vec3,
+    pub fraction: f64,
+    pub continuity: Continuity,
+    pub strength: f64,
+}
+
 /// What a patch on a loop of edges must do besides filling it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PatchSpec {
@@ -146,6 +155,7 @@ pub struct PatchSpec {
     pub edges: Vec<(Vec3, Continuity)>,
     /// Scales of the cross-boundary tangent, keyed by a pick on the edge. Default 1.
     pub strengths: Vec<(Vec3, f64)>,
+    pub splits: Vec<PatchSplit>,
     /// Points the patch passes through.
     pub points: Vec<Vec3>,
     /// How full the patch's middle is, `crown` times the loop's size (−0.9…3): the bump of
@@ -159,7 +169,15 @@ pub struct PatchSpec {
 
 impl Default for PatchSpec {
     fn default() -> PatchSpec {
-        PatchSpec { continuity: Continuity::G0, edges: Vec::new(), strengths: Vec::new(), points: Vec::new(), crown: 0.0, single_face: false }
+        PatchSpec {
+            continuity: Continuity::G0,
+            edges: Vec::new(),
+            strengths: Vec::new(),
+            splits: Vec::new(),
+            points: Vec::new(),
+            crown: 0.0,
+            single_face: false,
+        }
     }
 }
 
@@ -169,6 +187,7 @@ impl PatchSpec {
         self.continuity == Continuity::G0
             && self.edges.iter().all(|(_, g)| *g == Continuity::G0)
             && self.strengths.is_empty()
+            && self.splits.is_empty()
             && self.points.is_empty()
     }
 }
@@ -376,6 +395,9 @@ fn general_fill(
             solidcraft_geom::fill_iso::MAX_ISO_EDGES
         )));
     }
+    if !spec.splits.is_empty() {
+        return segmented_fill(body, record, chain, orders, strengths, spec);
+    }
     let pieces = loop_pieces(record, chain)?;
     let edges: Vec<IsoEdge> = pieces.iter().map(|p| iso_edge(record, p)).collect::<Result<_>>()?;
     let size = body.size().max(solidcraft_geom::LINEAR_TOL);
@@ -461,6 +483,96 @@ fn general_fill(
     Ok((made, report))
 }
 
+/// Divide the solver's boundary stations while retaining the original edges of the trim.
+fn segmented_fill(
+    body: &Body,
+    record: &b::Brep,
+    chain: &[(usize, bool)],
+    orders: &[Continuity],
+    strengths: &[f64],
+    spec: &PatchSpec,
+) -> Result<(Body, PatchReport)> {
+    let bad = |message: &str| KernelError::Invalid(format!("patch contour: {message}"));
+    if spec.crown != 0.0 || spec.splits.len() > chain.len() {
+        return Err(bad("split constraints require a patch without crown and at most one split per edge"));
+    }
+    let mut breaks = std::collections::BTreeMap::new();
+    for split in &spec.splits {
+        if !split.edge.is_finite()
+            || !(0.0 < split.fraction && split.fraction < 1.0)
+            || !(crate::MIN_TANGENT_STRENGTH..=crate::MAX_TANGENT_STRENGTH).contains(&split.strength)
+        {
+            return Err(bad("a split needs a point on the edge, a fraction between zero and one and a valid strength"));
+        }
+        let edge = nearest_edge(record, split.edge, pick_reach(body)).ok_or_else(|| bad("the split edge is missing"))?;
+        if !chain.iter().any(|&(e, _)| e == edge) || breaks.insert(edge, split).is_some() {
+            return Err(bad("each split must identify a different contour edge"));
+        }
+    }
+    // A logical division carrying the same constraint on both sides does not change the fit.
+    if chain
+        .iter()
+        .enumerate()
+        .all(|(i, &(edge, _))| breaks.get(&edge).is_none_or(|split| split.continuity == orders[i] && split.strength == strengths[i]))
+    {
+        let plain = PatchSpec { splits: Vec::new(), ..spec.clone() };
+        if plain.is_plain() {
+            let at = chain
+                .iter()
+                .map(|&(edge, forward)| Side::new(record, edge, forward)?.point(0.5).ok_or_else(|| bad("could not sample a contour edge")))
+                .collect::<Result<Vec<_>>>()?;
+            return patch_edges_crowned(body, &at, plain.crown).map(|patch| (patch, PatchReport::default()));
+        }
+        return general_fill(body, record, chain, orders, strengths, &plain);
+    }
+    let size = body.size().max(solidcraft_geom::LINEAR_TOL);
+    let mut sides = Vec::new();
+    let mut beside = Vec::new();
+    let mut scales = Vec::new();
+    for (i, &(edge, forward)) in chain.iter().enumerate() {
+        let (order, strength) = (orders[i], strengths[i]);
+        let original = Side::new(record, edge, forward)?;
+        let [a, z] = original.interval;
+        let mut pieces = vec![(original, order, strength)];
+        if let Some(split) = breaks.get(&edge) {
+            let at = a + (z - a) * split.fraction;
+            let part = |range| -> Result<Side> {
+                let mut side = Side::new(record, edge, forward)?;
+                side.interval = range;
+                let start = if forward { range[0] } else { range[1] };
+                let original_start = if forward { a } else { z };
+                if start != original_start {
+                    side.start = side.curve.point(start).ok_or_else(|| bad("could not sample the split point"))?;
+                }
+                Ok(side)
+            };
+            pieces = vec![(part([a, at])?, order, strength), (part([at, z])?, split.continuity, split.strength)];
+            if !forward {
+                pieces.reverse();
+            }
+        }
+        for (side, order, strength) in pieces {
+            if continuity_order(order) > 2 {
+                return Err(bad("split constraints support continuity from G0 to G2"));
+            }
+            sides.push(side);
+            beside.push(if order == Continuity::G0 { None } else { Some(Beside::new(record, edge, forward, order, size)?) });
+            scales.push(strength);
+        }
+    }
+    let mut across = |i: usize, ts: &[f64]| -> std::result::Result<Vec<Option<Across>>, String> {
+        match beside.get(i).ok_or("no such contour segment")? {
+            None => Ok(vec![None; ts.len()]),
+            Some(side) => ts.iter().map(|t| side.across(record, *t).map_err(|e| e.to_string())).collect(),
+        }
+    };
+    let (patch, report, target) = trimmed_fit(body, record, chain, sides, &scales, spec, &mut across)?;
+    if report.jumps[2] > target {
+        return Err(bad(&format!("curvature mismatch {:.3e} mm⁻¹ exceeds {:.3e} mm⁻¹", report.jumps[2], target)));
+    }
+    Ok((patch, report))
+}
+
 /// Try a regular, single surface trimmed by the original loop edges. Return its measured
 /// conditions and the nominal curvature target, so the caller can compare the candidate.
 fn trimmed_fill(
@@ -471,9 +583,20 @@ fn trimmed_fill(
     spec: &PatchSpec,
     across: &mut dyn FnMut(usize, &[f64]) -> std::result::Result<Vec<Option<Across>>, String>,
 ) -> Result<(Body, PatchReport, f64)> {
-    use solidcraft_geom::fill_general::{FillSpec, fill_general};
+    let sides = chain.iter().map(|&(edge, forward)| Side::new(record, edge, forward)).collect::<Result<Vec<_>>>()?;
+    trimmed_fit(body, record, chain, sides, strengths, spec, across)
+}
 
-    let mut sides = chain.iter().map(|&(edge, forward)| Side::new(record, edge, forward)).collect::<Result<Vec<_>>>()?;
+fn trimmed_fit(
+    body: &Body,
+    record: &b::Brep,
+    chain: &[(usize, bool)],
+    mut sides: Vec<Side>,
+    strengths: &[f64],
+    spec: &PatchSpec,
+    across: &mut dyn FnMut(usize, &[f64]) -> std::result::Result<Vec<Option<Across>>, String>,
+) -> Result<(Body, PatchReport, f64)> {
+    use solidcraft_geom::fill_general::{FillSpec, fill_general};
     let fail = |s: &str| KernelError::Invalid(format!("trimmed patch: {s}"));
     let mut rim = Vec::new();
     for side in &mut sides {
@@ -492,8 +615,8 @@ fn trimmed_fill(
     for k in 0..n {
         let prev = (k + n - 1) % n;
         let corner = sides[prev].direction(1.0).zip(sides[k].direction(0.0)).is_none_or(|(a, b)| a.dot(b) < turn);
-        let arriving = across(prev, &[sides[prev].interval[1]]).map_err(KernelError::Invalid)?;
-        let leaving = across(k, &[sides[k].interval[0]]).map_err(KernelError::Invalid)?;
+        let arriving = across(prev, &[sides[prev].parameter(1.0)]).map_err(KernelError::Invalid)?;
+        let leaving = across(k, &[sides[k].parameter(0.0)]).map_err(KernelError::Invalid)?;
         let clash = arriving
             .first()
             .copied()
@@ -504,8 +627,7 @@ fn trimmed_fill(
     }
     let mut stations = |k: usize, ts: &[f64]| -> std::result::Result<Vec<Station>, String> {
         let side = sides.get_mut(k).ok_or("no contour side")?;
-        let [a, b] = side.interval;
-        let params: Vec<_> = ts.iter().map(|&t| a + (b - a) * t).collect();
+        let params: Vec<_> = ts.iter().map(|&t| side.parameter(t)).collect();
         let conditions = across(k, &params)?;
         let (corner, clash) = *corners.get(k).ok_or("no corner information")?;
         let strength = strengths.get(k).copied().unwrap_or(1.0);
@@ -1057,6 +1179,7 @@ struct Side {
     interval: [f64; 2],
     forward: bool,
     start: Vec3,
+    full_interval: [f64; 2],
 }
 
 impl Side {
@@ -1066,7 +1189,13 @@ impl Side {
         let v = edge.vertices[if forward { 0 } else { 1 }];
         let start = record.vertices.get(v as usize).map(|v| Vec3::new(v.point[0], v.point[1], v.point[2]));
         let start = start.ok_or_else(|| KernelError::Failed("patch: vertex reference".into()))?;
-        Ok(Side { curve, interval: edge.interval, forward, start })
+        Ok(Side { curve, interval: edge.interval, forward, start, full_interval: edge.interval })
+    }
+
+    fn parameter(&self, t: f64) -> f64 {
+        let [a, z] = self.interval;
+        let [start, end] = self.full_interval;
+        if self.forward { a + (z - a) * t } else { start + (end - z) + (z - a) * t }
     }
 
     fn point(&mut self, t: f64) -> Option<Vec3> {

@@ -1179,6 +1179,22 @@ fn patch_rails_schema(generator: &mut SchemaGenerator) -> Schema {
     })
 }
 
+fn patch_splits_schema(generator: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "type": "array", "maxItems": MAX_PICKS,
+        "items": {"type": "object", "additionalProperties": false,
+            "required": ["edge", "fraction", "group", "g"],
+            "properties": {
+                "edge": point_schema(generator),
+                "fraction": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1},
+                "group": {"type": "integer", "minimum": 1},
+                "g": patch_word(),
+                "strength": {"type": ["string", "number"]}
+            }
+        }
+    })
+}
+
 /// A planar face on a sketch's regions or on its planar 3D-sketch loops, or one face on a closed
 /// loop of a body's edges. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1206,6 +1222,13 @@ pub struct PatchParams {
     #[serde(default, deserialize_with = "patch_continuity", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "patch_continuity_schema")]
     pub continuity: Option<Value>,
+    /// Positive contour numbers in edge-selection order. Equal numbers form a group.
+    #[serde(default, deserialize_with = "present")]
+    pub groups: Option<Vec<u32>>,
+    /// Optional local divisions. The fraction runs from the selected edge's start to its end.
+    #[serde(default, deserialize_with = "present")]
+    #[schemars(schema_with = "patch_splits_schema")]
+    pub splits: Option<Value>,
     #[serde(default, deserialize_with = "patch_points", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "patch_points_schema")]
     pub points: Option<FacePoints>,
@@ -1243,6 +1266,6 @@ fn patch_continuity_reply_schema(generator: &mut SchemaGenerator) -> Schema {
     json_schema!({
         "description": "How the patch meets the faces beside its loop: `all` when it is not g0, and the edges picked with their own `g`; `{}` when every edge is g0.",
         "type": "object",
-        "properties": {"all": patch_word(), "edges": {"type": "array", "items": entry}}
+        "properties": {"all": patch_word(), "edges": {"type": "array", "items": entry}, "groups": {"type": "array", "items": {"type": "integer", "minimum": 1}}, "splits": patch_splits_schema(generator)}
     })
 }

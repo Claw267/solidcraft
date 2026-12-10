@@ -142,15 +142,30 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 for g in std::iter::once(continuity.all).chain(continuity.edges.iter().map(|e| e.g)) {
                     kernel::built_by(g, kernel::Construction::Patch).map_err(kernel::KernelError::from)?;
                 }
+                let grouped = continuity.grouped_edges(edges);
+                let group_settings = continuity.group_settings(edges);
+                let splits = continuity
+                    .splits
+                    .iter()
+                    .map(|split| {
+                        let (g, strength) = group_settings.get(&split.group).copied().unwrap_or((split.g, split.strength.as_ref()));
+                        Ok(kernel::PatchSplit {
+                            edge: split.edge.0,
+                            fraction: split.fraction,
+                            continuity: g,
+                            strength: strength.map(|v| val(vals, v, Kind::Unitless)).transpose()?.unwrap_or(1.0),
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
                 let spec = kernel::PatchSpec {
                     continuity: continuity.all,
-                    edges: continuity.edges.iter().map(|e| (e.edge.0, e.g)).collect(),
-                    strengths: continuity
-                        .edges
+                    edges: grouped.iter().map(|e| (e.edge.0, e.g)).collect(),
+                    strengths: grouped
                         .iter()
                         .filter_map(|e| e.strength.as_ref().map(|v| (e.edge.0, v)))
                         .map(|(p, v)| Ok((p, val(vals, v, Kind::Unitless)?)))
                         .collect::<Result<_>>()?,
+                    splits,
                     points: crate::plain(points),
                     crown: *crown,
                     single_face: *single_face,
