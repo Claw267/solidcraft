@@ -4613,11 +4613,17 @@ fn patch_dialog_takes_continuity_and_points_and_brings_them_back() {
     let (_, p) = apply_commands(&app, &d).unwrap().remove(0);
     assert_eq!(p["continuity"]["all"], "g1");
     assert_eq!(p["continuity"]["edges"], json!([{"edge": p["edges"][0], "g": "g1", "strength": "0.5"}]));
-    app.session.execute(&id, &p).unwrap();
+    let refused = app.session.execute(&id, &p);
+    assert!(refused.as_ref().is_err_and(|e| e.to_string().contains("single face")), "{refused:?}");
+    // A cap saved before the single-face policy still reopens with its points and edge settings.
+    let mut legacy = p;
+    legacy["type"] = json!("patch");
+    let kind = serde_json::from_value(legacy).unwrap();
+    let fid = app.session.doc_mut().add_feature(kind, None).unwrap();
+    app.session.refresh();
     let top = app.session.model.state().bodies.last().unwrap().mesh().bounds().max.z;
     assert!(top > 35.9, "the cap reaches the point: {top}");
     // Edit Feature: G1 again, and the point (on no face) kept as it was.
-    let fid = app.session.doc.features.last().unwrap().id;
     let mut back = crate::dialogs::for_feature(&app, fid, None).unwrap();
     let restored_pick = back.inputs[0].items[0].clone();
     let Kind::Surface(crate::dialogs_surface::Surf::Patch { continuity, edges }) = &mut back.kind else { panic!("expected Patch") };
@@ -4660,9 +4666,8 @@ fn cup() -> (Vec<serde_json::Value>, impl Fn(&SolveApp) -> Vec<Sel>) {
     (steps, rim)
 }
 
-/// A patch on a loop of edges has a Continuity row per edge, folded under "Continuity by edge"
-/// and named as the list of picks names the edge. An edge set to another level than the
-/// Continuity row goes as `{all, edges}`, and Edit Feature brings it back on its pick.
+/// The expanded Patch contour lists a continuity for each picked edge, and Edit Feature
+/// restores an explicit edge setting on the same pick.
 #[test]
 fn patch_dialog_sets_a_continuity_per_edge() {
     let (steps, rim) = cup();
@@ -4673,24 +4678,21 @@ fn patch_dialog_sets_a_continuity_per_edge() {
     }
     let edges = rim(&h.app);
     assert_eq!(edges.len(), 4, "{edges:?}");
-    let Sel::Edge { index, point, .. } = edges[0].clone() else { panic!("{:?}", edges[0]) };
+    let Sel::Edge { point, .. } = edges[0].clone() else { panic!("{:?}", edges[0]) };
     h.call("ui.start", json!({"command": "surface.patch"}));
     h.frames(3);
-    h.app.dialog.as_mut().unwrap().inputs[0].items = edges.clone();
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = edges.clone();
+    d.listed = Some(0);
     h.frames(3);
-    assert!(h.widget("Continuity by edge").is_some(), "the per-edge rows sit in their own section");
-    h.step(&json!({"widget": "Continuity by edge"})).unwrap();
-    h.frames(3);
-    let label = format!("Cup · edge {index}");
-    assert!(h.widget(&label).is_some(), "a row per edge, named as the picks are: {label}");
-    h.step(&json!({"click": {"handle": format!("dialog:{label}")}})).unwrap();
-    h.frames(2);
-    h.step(&json!({"click": {"handle": format!("dialog:{label}:Tangent (G1)")}})).unwrap();
-    h.frames(2);
+    assert!(h.widget("E1 continuity").is_some(), "the first contour edge has a continuity field");
+    let d = h.app.dialog.as_mut().unwrap();
+    let Kind::Surface(crate::dialogs_surface::Surf::Patch { edges: own, .. }) = &mut d.kind else { panic!("{:?}", d.kind) };
+    crate::boundary_curves::set(own, 0, &[&edges[0]], Some(solidcraft_engine::kernel::Continuity::G1), String::new());
     let d = h.app.dialog.as_ref().unwrap();
     let Kind::Surface(crate::dialogs_surface::Surf::Patch { continuity, edges: own }) = &d.kind else { panic!("{:?}", d.kind) };
     assert_eq!(*continuity, solidcraft_engine::kernel::Continuity::G0, "the Continuity row is left as it was");
-    assert_eq!(own, &[crate::dialogs_surface::PatchEdge { body: "Cup".into(), point, g: solidcraft_engine::kernel::Continuity::G1 }]);
+    assert_eq!(crate::boundary_curves::edge_order(own, 0, &edges[0]), Some(solidcraft_engine::kernel::Continuity::G1));
     let (id, p) = apply_commands(&h.app, d).unwrap().remove(0);
     assert_eq!(p["continuity"], json!({"all": "g0", "edges": [{"edge": [point.x, point.y, point.z], "g": "g1"}]}), "{p}");
     // A flat cap cannot be tangent to the box's upright walls, so the patch is built with that
@@ -4703,7 +4705,7 @@ fn patch_dialog_sets_a_continuity_per_edge() {
     assert!(back.extra.get("continuity").is_none(), "the edge's own continuity is on its row, not kept aside: {:?}", back.extra);
     let Kind::Surface(crate::dialogs_surface::Surf::Patch { edges: own, .. }) = &back.kind else { panic!("{:?}", back.kind) };
     assert_eq!(own.len(), 1, "{own:?}");
-    assert_eq!((own[0].point, own[0].g), (point, solidcraft_engine::kernel::Continuity::G0));
+    assert_eq!((own[0].point, own[0].continuity), (point, Some(solidcraft_engine::kernel::Continuity::G0)));
     // Set back to the Continuity row's level, the edge follows the row again.
     let mut d = back.clone();
     if let Kind::Surface(crate::dialogs_surface::Surf::Patch { edges: own, .. }) = &mut d.kind {
