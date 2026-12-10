@@ -379,7 +379,7 @@ fn general_fill(
     let pieces = loop_pieces(record, chain)?;
     let edges: Vec<IsoEdge> = pieces.iter().map(|p| iso_edge(record, p)).collect::<Result<_>>()?;
     let size = body.size().max(solidcraft_geom::LINEAR_TOL);
-    let mut beside: Vec<Option<Beside>> = Vec::with_capacity(pieces.len());
+    let mut beside: Vec<Option<Beside<'_>>> = Vec::with_capacity(pieces.len());
     let mut scales = Vec::with_capacity(pieces.len());
     for p in &pieces {
         let k = chain.iter().position(|&(e, _)| e == p.edge);
@@ -410,7 +410,20 @@ fn general_fill(
         None
     };
     let iso_spec = IsoSpec { tol: face_tolerance(body), angle_tol, crown: spec.crown, corner_turn, points: &spec.points, strengths: &scales };
-    let fill = solidcraft_geom::fill_iso::iso_fill(&edges, &mut across, &iso_spec).map_err(spline_error)?;
+    let fill = match solidcraft_geom::fill_iso::iso_fill(&edges, &mut across, &iso_spec).map_err(spline_error) {
+        Ok(fill) => fill,
+        Err(error) if spec.single_face => {
+            let reason = match trimmed {
+                Some(Ok((_, report, target))) => {
+                    format!("curvature mismatch on the trimmed face was {:.3e} mm⁻¹ against the target {:.3e} mm⁻¹", report.jumps[2], target)
+                }
+                Some(Err(error)) => error.to_string(),
+                None => "the trimmed solver does not support this combination of boundary constraints".into(),
+            };
+            return Err(KernelError::Invalid(format!("cannot build this patch as a single face: {reason}. Isoparametric fit: {error}")));
+        }
+        Err(error) => return Err(error),
+    };
     let a = fill.achieved;
     // The existing fill can accept a residual G2 mismatch after refinement. When a regular
     // trimmed face already meets the position and tangent tolerances, prefer it if its worst
@@ -553,19 +566,27 @@ fn trimmed_fill(
     // A projected surface can be limited by its plane or fail to build its trim. Try the
     // free parametrization using exactly the same stations and the existing curvature target.
     let curvature_tol = if projected.as_ref().is_some_and(Result::is_ok) { target } else { f64::MAX };
-    let free = fill_general(n, &mut stations, &FillSpec { tol, angle_tol, curvature_tol, crown: 0.0, points: &spec.points })
-        .map_err(spline_error)
-        .and_then(|fit| {
-            let mut report = PatchReport {
-                gap: fit.deviation,
-                normal_deviation_deg: fit.normal_deviation.to_degrees(),
-                normal_deviation_all_deg: fit.normal_deviation_all.to_degrees(),
-                point_gap: fit.point_deviation,
-                ..PatchReport::default()
-            };
-            report.jumps[2] = fit.curvature_mismatch;
-            build(crate::surfaces::spline_surface(&fit.surface), fit.counter_clockwise, &Pcurves::Computed, report)
-        });
+    let mut fit_free = |curvature_tol| {
+        let fit =
+            fill_general(n, &mut stations, &FillSpec { tol, angle_tol, curvature_tol, crown: 0.0, points: &spec.points }).map_err(spline_error)?;
+        let mut report = PatchReport {
+            gap: fit.deviation,
+            normal_deviation_deg: fit.normal_deviation.to_degrees(),
+            normal_deviation_all_deg: fit.normal_deviation_all.to_degrees(),
+            point_gap: fit.point_deviation,
+            ..PatchReport::default()
+        };
+        report.jumps[2] = fit.curvature_mismatch;
+        build(crate::surfaces::spline_surface(&fit.surface), fit.counter_clockwise, &Pcurves::Computed, report)
+    };
+    let free = fit_free(curvature_tol);
+    if spec.single_face
+        && curvature_tol > target
+        && free.as_ref().is_ok_and(|(_, report, _)| report.jumps[2] > target)
+        && let Ok(refined) = fit_free(target)
+    {
+        return Ok(refined);
+    }
     match (projected, free) {
         (Some(Ok(projected)), Err(_)) => Ok(projected),
         (Some(Err(projected)), Err(free)) => Err(fail(&format!("projected fit: {projected}; free fit: {free}"))),
@@ -802,8 +823,9 @@ fn iso_edge(record: &b::Brep, piece: &Piece) -> Result<IsoEdge> {
 /// The face beside a G1 … G4 edge, read at points of the edge: its record surface, which side of
 /// it is outward, whether its boundary runs the edge the loop's way, and how much of it is read
 /// (`order`: its tangent plane for G1, and its jet to that order above).
-struct Beside {
+struct Beside<'a> {
     surface: ExactSurface,
+    pcurve: &'a Curve2,
     side: f64,
     along: bool,
     edge: usize,
@@ -812,8 +834,8 @@ struct Beside {
     reach: f64,
 }
 
-impl Beside {
-    fn new(record: &b::Brep, e: usize, forward: bool, order: Continuity, size: f64) -> Result<Beside> {
+impl<'a> Beside<'a> {
+    fn new(record: &'a b::Brep, e: usize, forward: bool, order: Continuity, size: f64) -> Result<Self> {
         let edge = record.edges.get(e).ok_or_else(|| KernelError::Failed("patch: edge reference".into()))?;
         let [u] = edge.uses.as_slice() else {
             return Err(KernelError::Invalid("an edge of the loop lies between two faces: g1 and up need the one face beside it".into()));
@@ -829,16 +851,17 @@ impl Beside {
                 _ => None,
             })
             .unwrap_or(true);
-        let used_forward = match face.loops.get(u.r#loop as usize) {
-            Some(b::Loop::Edges { edges }) => edges.get(u.position as usize).map(|x| x.forward),
+        let edge_use = match face.loops.get(u.r#loop as usize) {
+            Some(b::Loop::Edges { edges }) => edges.get(u.position as usize),
             _ => None,
         }
         .ok_or_else(|| KernelError::Failed("patch: edge use".into()))?;
         // A face's boundary runs counter-clockwise about its outward normal: the record's loops
         // run so about the natural normal, reversed where the outward side is the other.
-        let runs_forward = used_forward == outward;
+        let runs_forward = edge_use.forward == outward;
         Ok(Beside {
             surface,
+            pcurve: &edge_use.pcurve,
             side: if outward { 1.0 } else { -1.0 },
             along: runs_forward == forward,
             edge: e,
@@ -861,8 +884,12 @@ impl Beside {
         let curve = ExactCurve::read(edge.parameters()).map_err(|e| KernelError::Invalid(e.to_string()))?;
         let Some((p, d)) = curve.derivs(tau) else { return Ok(None) };
         let Some(tangent) = (d * if self.forward { 1.0 } else { -1.0 }).normalized() else { return Ok(None) };
-        let uv =
-            self.surface.project(p, None, self.reach).ok_or_else(|| KernelError::Invalid("a picked edge is not on the face beside it".into()))?;
+        // Start on the face's recorded trim so a nearby part of the untrimmed support does not
+        // supply the normal and curvature for this boundary station.
+        let uv = solidcore_ops::pcurve::eval(self.pcurve, tau)
+            .and_then(|near| self.surface.project(p, Some(near), self.reach))
+            .or_else(|| self.surface.project(p, None, self.reach))
+            .ok_or_else(|| KernelError::Invalid("a picked edge is not on the face beside it".into()))?;
         let (_, su, sv) =
             self.surface.derivs(uv[0], uv[1]).ok_or_else(|| KernelError::Failed("patch: the face beside an edge has no derivatives".into()))?;
         let normal =
