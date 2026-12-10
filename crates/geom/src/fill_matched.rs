@@ -339,7 +339,7 @@ fn derivatives(grid: &Grid, heights: &[f64], q: [f64; 2]) -> Option<[f64; 6]> {
 }
 
 /// One grid's fit of the rows: the normal equations of the weighed rows and the energy.
-fn solve(grid: &Grid, rows: &[Row], cell: f64, level: usize, weighted: bool) -> SplineResult<Vec<f64>> {
+fn solve(grid: &Grid, rows: &[Row], cell: f64, level: usize, weighted: bool, tangent_scale: f64) -> SplineResult<Vec<f64>> {
     let [cu, cv] = grid.count;
     let n = cu * cv;
     let mut band = Band::new(n, 3 * cu + 3)?;
@@ -360,7 +360,7 @@ fn solve(grid: &Grid, rows: &[Row], cell: f64, level: usize, weighted: bool) -> 
     let refine = if weighted { level as f64 / MIN_SPANS as f64 } else { 1.0 };
     // On fine grids give the geometric data precedence over the fairness and strength terms.
     let position_weight = (refine / 8.0).max(1.0);
-    let tangent_weight = (refine / 2.0).max(1.0);
+    let tangent_weight = (refine / 2.0).max(1.0) * tangent_scale;
     let curvature_weight = (refine / 4.0).max(1.0);
     for row in rows.iter().filter(|r| r.fitted) {
         let basis = |r: [usize; 2]| -> SplineResult<(usize, [f64; 4], usize, [f64; 4])> {
@@ -521,11 +521,31 @@ fn fit_round(all: &[(Station, bool)], spec: &MatchedSpec, level: usize, per_side
         }
         let grid = Grid::new(spans, lo, hi);
         let cell = grid.cell(0).max(grid.cell(1));
-        let heights = solve(&grid, &rows, cell, level, weighted)?;
-        let [dev, ang, ang_all, cur, cur_all] = achieved(&grid, &heights, &rows, &frame)?;
+        let fit = |tangent_scale| {
+            let heights = solve(&grid, &rows, cell, level, weighted, tangent_scale)?;
+            let measured = achieved(&grid, &heights, &rows, &frame)?;
+            Ok::<_, SplineError>((heights, measured))
+        };
+        let within = |[dev, ang, _, cur, _]: [f64; 5]| dev <= spec.tol && ang <= spec.angle_tol && cur <= spec.curvature_tol;
+        let (mut heights, mut measured) = fit(1.0)?;
+        // At the finest grid try a stronger tangent fit if position already passes.
+        // Accept it only if it still meets all three geometric tolerances.
+        if weighted
+            && holds
+            && measured_curvature
+            && level == MAX_MATCHED_SPANS
+            && measured[0] <= spec.tol
+            && measured[1] > spec.angle_tol
+            && let Ok((retry, checked)) = fit(2.0)
+            && within(checked)
+        {
+            heights = retry;
+            measured = checked;
+        }
+        let [dev, ang, ang_all, cur, cur_all] = measured;
         let s = Shortfall { deviation: dev, angle: ang, curvature: cur };
         best = best.min(s);
-        if dev <= spec.tol && ang <= spec.angle_tol && cur <= spec.curvature_tol && holds && measured_curvature {
+        if within(measured) && holds && measured_curvature {
             let surface = grid.surface(&heights, frame.o, frame.x, frame.y, frame.n)?;
             let fill = LoopFill {
                 surface,
