@@ -474,6 +474,7 @@ fn solve(
     scales: [f64; 3],
     points: &[([f64; 2], f64)],
     planar: bool,
+    smooth_junctions: bool,
 ) -> SplineResult<Vec<f64>> {
     let [cu, cv] = grid.count;
     let n = cu * cv;
@@ -599,6 +600,41 @@ fn solve(
     }
     let lambda = FAIRNESS * fitted as f64 / n as f64 * grid.cell(0) * grid.cell(1);
     grid.energy(lambda, &mut |(i, j), (k, l), value| band.add(j * cu + i, l * cu + k, value));
+    if smooth_junctions {
+        // The narrow cells of the sparse grid can concentrate bending just inside a
+        // G0-to-matched corner. Add thin-plate energy there, tapering to zero over the
+        // surrounding cells. The boundary rows and their acceptance tests stay independent.
+        const REACH: i32 = 12;
+        const CORNER_ENERGY: f64 = 2048.0;
+        let [du, dv] = [grid.cell(0), grid.cell(1)];
+        let scale = (CORNER_ENERGY * lambda * du * dv).sqrt();
+        let count = rows.len();
+        for (i, corner) in rows.iter().enumerate().filter(|(_, row)| row.corner) {
+            if rows[(i + count - 1) % count].gradient.is_some() == rows[(i + 1) % count].gradient.is_some() {
+                continue;
+            }
+            for u in -REACH..=REACH {
+                for v in -REACH..=REACH {
+                    let distance2 = f64::from(u * u + v * v) / f64::from(REACH * REACH);
+                    let q = [corner.q[0] + (f64::from(u) + 0.25) * du, corner.q[1] + (f64::from(v) + 0.25) * dv];
+                    if distance2 >= 1.0 || !inside_loop(q, &rim) {
+                        continue;
+                    }
+                    for (ru, rv, factor) in [(2, 0, 1.0), (1, 1, std::f64::consts::SQRT_2), (0, 2, 1.0)] {
+                        let (Some((a, bu)), Some((b, bv))) = (grid.basis_derivative(0, q[0], ru), grid.basis_derivative(1, q[1], rv)) else {
+                            return invalid("a corner energy sample is off the grid");
+                        };
+                        let terms: Vec<_> = bv
+                            .iter()
+                            .enumerate()
+                            .flat_map(|(j, &wv)| bu.iter().enumerate().map(move |(i, &wu)| ((b + j) * cu + a + i, wu * wv)))
+                            .collect();
+                        add(&terms, 0.0, factor * scale * (1.0 - distance2), &mut band, &mut rhs);
+                    }
+                }
+            }
+        }
+    }
     band.solve(rhs).map_err(Into::into)
 }
 
@@ -712,8 +748,8 @@ fn fit_round(
         }
         let grid = Grid::new(spans, lo, hi);
         let cell = grid.cell(0).max(grid.cell(1));
-        let fit = |rows, scales, planar| {
-            let heights = solve(&grid, rows, cell, level, weighted, scales, &interior, planar)?;
+        let fit = |rows, scales, planar, smooth_junctions| {
+            let heights = solve(&grid, rows, cell, level, weighted, scales, &interior, planar, smooth_junctions)?;
             let measured = achieved(&grid, &heights, rows, &frame)?;
             let point = interior.iter().try_fold(0.0_f64, |worst, &(q, height)| {
                 let [h, ..] = derivatives(&grid, &heights, q).ok_or_else(|| SplineError::Invalid("could not evaluate an interior point".into()))?;
@@ -726,7 +762,12 @@ fn fit_round(
         // On the sparse retry, give position and the two derivative orders separate weights.
         // The fit must still pass the original tolerances at the independent check stations.
         let scales = if level == FINE_MATCHED_SPANS { [8.0, 8.0, 128.0] } else { [1.0; 3] };
-        let (mut heights, mut measured, mut point) = match fit(&rows, scales, false) {
+        let smoothed = if level == FINE_MATCHED_SPANS && measured_angle && measured_curvature {
+            fit(&rows, scales, false, true).ok().filter(|(_, measured, point)| within(*measured, *point))
+        } else {
+            None
+        };
+        let (mut heights, mut measured, mut point) = match smoothed.map_or_else(|| fit(&rows, scales, false, false), Ok) {
             Ok(candidate) => candidate,
             Err(_) if level == FINE_MATCHED_SPANS => return Ok(Round::Exhausted(best)),
             Err(error) => return Err(error),
@@ -743,7 +784,7 @@ fn fit_round(
             && curvature_covered
             && level == MAX_MATCHED_SPANS
             && let Some(scales) = retry
-            && let Ok((candidate, checked, gap)) = fit(&rows, scales, false)
+            && let Ok((candidate, checked, gap)) = fit(&rows, scales, false, false)
             && within(checked, gap)
         {
             heights = candidate;
@@ -761,7 +802,7 @@ fn fit_round(
             && level == MAX_MATCHED_SPANS
             && let Some(local) = planar_transition(all, &rows, per_side, spec.angle_tol, measured_curvature)
             && local.iter().any(|r| r.curvature.is_some() && !r.corner && r.to_corner >= FADE_SHARE && r.to_tangent_fade >= FADE_SHARE)
-            && let Ok((candidate, checked, gap)) = fit(&local, [1.0; 3], true)
+            && let Ok((candidate, checked, gap)) = fit(&local, [1.0; 3], true, false)
             && within(checked, gap)
         {
             (heights, measured, point) = (candidate, checked, gap);
