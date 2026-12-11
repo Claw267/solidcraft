@@ -29443,81 +29443,103 @@ fn eval_feature_kind(
             }
             apply_traced(doc, st, f, made, *operation, &[])
         }
-        FeatureKind::SplitFace { faces, body, plane, tool, sketch, loops, wires, direction, drawn_polylines } => {
-            let i = body_at(st, body, &crate::plain(faces))?;
-            let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
-            let mut picked: Vec<usize> = Vec::new();
-            let mut picked_at = Vec::new();
-            for p in faces {
-                let fi = crate::appearance::face_index_at(&mb, p.0)
-                    .ok_or_else(|| DocError::Invalid(format!("Split Face: no face of {} at {}", mb.name, p.0)))?;
-                if !picked.contains(&fi) {
-                    picked.push(fi);
-                    picked_at.push(p.0);
+        FeatureKind::SplitFace { faces, body, face_bodies, plane, tool, sketch, loops, wires, direction, drawn_polylines } => {
+            let mut targets: Vec<(usize, Vec<crate::FacePick>)> = Vec::new();
+            if face_bodies.is_empty() {
+                let index = body_at(st, body, &crate::plain(faces))?;
+                targets.push((index, faces.clone()));
+            } else {
+                if faces.len() != face_bodies.len() || faces.len() > 1000 {
+                    return Err(DocError::Invalid("Split Face needs one body per face".into()));
                 }
-            }
-            let split_tool = match (tool, sketch) {
-                (Some(t), _) => {
-                    let tb = st.body(&t.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", t.body)))?;
-                    let face = crate::appearance::face_index_at(tb, t.point.0)
-                        .ok_or_else(|| DocError::Invalid(format!("no face of `{}` at the tool point", t.body)))?;
-                    kernel::SplitTool::Face { body: &tb.body, face }
-                }
-                (None, Some(sid)) if !wires.is_empty() || sketch_splits_with_wires(st, sid.0) => {
-                    let ss = require_sketch(doc, st, sid.0, "sketch")?;
-                    // The 3D curves, and the direction (given in this feature's frame), in the
-                    // frame the target body is stored in (its component's placement and its own
-                    // offset), each curve as its exact segments.
-                    let inverse = crate::mat_inverse(&body_world(doc, &mb))
-                        .ok_or_else(|| DocError::Invalid(format!("the placement of `{}` cannot be inverted", mb.name)))?;
-                    let owner = doc.feature(ss.feature).map(|o| o.component).unwrap_or(0);
-                    let ss = path_with_frame(ss, &crate::mat_mul(&inverse, &doc.component_transform(owner)), &inverse)?;
-                    let along = crate::mat_mul(&inverse, &doc.component_transform(f.component));
-                    let picked_wires = split_wires(&ss, wires)?;
-                    kernel::curves3d_tool(&mb.body, &picked, picked_wires, direction.map(|d| crate::apply_vector(&along, d.0)))?
-                }
-                (None, Some(sid)) => {
-                    let ss = require_sketch(doc, st, sid.0, "sketch")?;
-                    // Each curve's exact segments (lines and arcs split by their own plane and cylinder,
-                    // splines, ellipses and conics by their own swept spans), or with `loops` the curves
-                    // joined end to end: a closed chain is not extended. A split saved before free-form
-                    // curves split exactly keeps their drawn polylines.
-                    let curves: Vec<Vec<cad_values::Seg2>> = if *loops {
-                        let ids: Vec<String> = ss.sketch.curves.iter().filter(|c| !c.construction).map(|c| c.id.clone()).collect();
-                        surface::curve_chains(ss, &ids)?
+                for (face, name) in faces.iter().zip(face_bodies) {
+                    let index = st.bodies.iter().position(|b| b.name == name.0).ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?;
+                    if let Some((_, faces)) = targets.iter_mut().find(|(target, _)| *target == index) {
+                        faces.push(*face);
                     } else {
-                        (0..ss.sketch.curves.len())
-                            .filter(|ci| ss.sketch.curves.get(*ci).is_some_and(|c| !c.construction))
-                            .map(|ci| if *drawn_polylines { None } else { ss.sketch.exact_segs(ci) }.unwrap_or_else(|| ss.sketch.segs(ci)))
-                            .filter(|segs| !segs.is_empty())
-                            .collect()
-                    };
-                    if curves.is_empty() {
-                        return Err(DocError::Invalid(format!("sketch `{}` has no curves to split with", ss.name)));
+                        targets.push((index, vec![*face]));
                     }
-                    kernel::SplitTool::Curves { plane: ss.plane, curves, along: direction.map(|d| d.0) }
                 }
-                (None, None) => kernel::SplitTool::Plane(doc.resolve_plane_in(vals, plane, 0, f.component, Some(st))?),
-            };
-            // A picked face the tool misses is left whole, with a warning, as long as the tool
-            // crosses one of them (#15583).
-            let (nb, from, missed) = kernel::split_faces_where_crossed(&mb.body, &picked, &split_tool)?;
-            if !missed.is_empty() {
-                let at: Vec<String> = picked
-                    .iter()
-                    .zip(&picked_at)
-                    .filter(|(fi, _)| missed.contains(fi))
-                    .map(|(_, p)| format!("({:.3}, {:.3}, {:.3})", p.x, p.y, p.z))
-                    .collect();
-                append_warning(
-                    warning,
-                    format!("the tool does not cross {} of the {} picked faces, left whole: at {}", missed.len(), picked.len(), at.join(", ")),
-                );
             }
-            let pieces = split_piece_roles(&nb, &from, &picked, &split_tool);
-            let nb = Traced::step(nb, &[&mb.traced()]).with_pieces(pieces);
-            if let Some(slot) = st.bodies.get_mut(i) {
-                *slot = mb.remade(nb);
+            let mut results = Vec::with_capacity(targets.len());
+            for (i, faces) in targets {
+                let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
+                let mut picked: Vec<usize> = Vec::new();
+                let mut picked_at = Vec::new();
+                for p in faces {
+                    let fi = crate::appearance::face_index_at(&mb, p.0)
+                        .ok_or_else(|| DocError::Invalid(format!("Split Face: no face of {} at {}", mb.name, p.0)))?;
+                    if !picked.contains(&fi) {
+                        picked.push(fi);
+                        picked_at.push(p.0);
+                    }
+                }
+                let split_tool = match (tool, sketch) {
+                    (Some(t), _) => {
+                        let tb = st.body(&t.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", t.body)))?;
+                        let face = crate::appearance::face_index_at(tb, t.point.0)
+                            .ok_or_else(|| DocError::Invalid(format!("no face of `{}` at the tool point", t.body)))?;
+                        kernel::SplitTool::Face { body: &tb.body, face }
+                    }
+                    (None, Some(sid)) if !wires.is_empty() || sketch_splits_with_wires(st, sid.0) => {
+                        let ss = require_sketch(doc, st, sid.0, "sketch")?;
+                        // The 3D curves, and the direction (given in this feature's frame), in the
+                        // frame the target body is stored in (its component's placement and its own
+                        // offset), each curve as its exact segments.
+                        let inverse = crate::mat_inverse(&body_world(doc, &mb))
+                            .ok_or_else(|| DocError::Invalid(format!("the placement of `{}` cannot be inverted", mb.name)))?;
+                        let owner = doc.feature(ss.feature).map(|o| o.component).unwrap_or(0);
+                        let ss = path_with_frame(ss, &crate::mat_mul(&inverse, &doc.component_transform(owner)), &inverse)?;
+                        let along = crate::mat_mul(&inverse, &doc.component_transform(f.component));
+                        let picked_wires = split_wires(&ss, wires)?;
+                        kernel::curves3d_tool(&mb.body, &picked, picked_wires, direction.map(|d| crate::apply_vector(&along, d.0)))?
+                    }
+                    (None, Some(sid)) => {
+                        let ss = require_sketch(doc, st, sid.0, "sketch")?;
+                        // Each curve's exact segments (lines and arcs split by their own plane and cylinder,
+                        // splines, ellipses and conics by their own swept spans), or with `loops` the curves
+                        // joined end to end: a closed chain is not extended. A split saved before free-form
+                        // curves split exactly keeps their drawn polylines.
+                        let curves: Vec<Vec<cad_values::Seg2>> = if *loops {
+                            let ids: Vec<String> = ss.sketch.curves.iter().filter(|c| !c.construction).map(|c| c.id.clone()).collect();
+                            surface::curve_chains(ss, &ids)?
+                        } else {
+                            (0..ss.sketch.curves.len())
+                                .filter(|ci| ss.sketch.curves.get(*ci).is_some_and(|c| !c.construction))
+                                .map(|ci| if *drawn_polylines { None } else { ss.sketch.exact_segs(ci) }.unwrap_or_else(|| ss.sketch.segs(ci)))
+                                .filter(|segs| !segs.is_empty())
+                                .collect()
+                        };
+                        if curves.is_empty() {
+                            return Err(DocError::Invalid(format!("sketch `{}` has no curves to split with", ss.name)));
+                        }
+                        kernel::SplitTool::Curves { plane: ss.plane, curves, along: direction.map(|d| d.0) }
+                    }
+                    (None, None) => kernel::SplitTool::Plane(doc.resolve_plane_in(vals, plane, 0, f.component, Some(st))?),
+                };
+                // A picked face the tool misses is left whole, with a warning, as long as the tool
+                // crosses one of them (#15583).
+                let (nb, from, missed) = kernel::split_faces_where_crossed(&mb.body, &picked, &split_tool)?;
+                if !missed.is_empty() {
+                    let at: Vec<String> = picked
+                        .iter()
+                        .zip(&picked_at)
+                        .filter(|(fi, _)| missed.contains(fi))
+                        .map(|(_, p)| format!("({:.3}, {:.3}, {:.3})", p.x, p.y, p.z))
+                        .collect();
+                    append_warning(
+                        warning,
+                        format!("the tool does not cross {} of the {} picked faces, left whole: at {}", missed.len(), picked.len(), at.join(", ")),
+                    );
+                }
+                let pieces = split_piece_roles(&nb, &from, &picked, &split_tool);
+                let nb = Traced::step(nb, &[&mb.traced()]).with_pieces(pieces);
+                results.push((i, mb.remade(nb)));
+            }
+            for (i, body) in results {
+                if let Some(slot) = st.bodies.get_mut(i) {
+                    *slot = body;
+                }
             }
             Ok(())
         }
@@ -31809,7 +31831,10 @@ pub fn face_point_names(doc: &Document, st: &ModelState, kind: &FeatureKind, com
         }
         return Ok(names);
     }
-    if matches!(kind, FeatureKind::SurfaceFillet { .. } | FeatureKind::SurfaceChamfer { .. }) || thread_target_bodies(doc, st, kind)?.is_some() {
+    if matches!(kind, FeatureKind::SurfaceFillet { .. } | FeatureKind::SurfaceChamfer { .. })
+        || matches!(kind, FeatureKind::SplitFace { face_bodies, .. } if !face_bodies.is_empty())
+        || thread_target_bodies(doc, st, kind)?.is_some()
+    {
         let mut names = Vec::with_capacity(pts.len());
         for (slot, point) in pts.iter().enumerate() {
             let scoped;
@@ -34690,6 +34715,7 @@ mod blend_failing_edge_diagnostic_tests {
                 FeatureKind::SplitFace {
                     faces: vec![crate::FacePick(Vec3::new(0.0, 0.0, 12.0))],
                     body: Some("Body1".into()),
+                    face_bodies: Vec::new(),
                     plane: PlaneRef::Origin { name: "YZ".into() },
                     tool: None,
                     sketch: None,

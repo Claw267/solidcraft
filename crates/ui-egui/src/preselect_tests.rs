@@ -4739,6 +4739,12 @@ fn patch_dialog_restores_numbered_groups_and_split() {
     let feature = h.app.session.doc.features.last().unwrap();
     let back = crate::dialogs::for_feature(&h.app, feature.id, None).unwrap();
     let (_, command) = apply_commands(&h.app, &back).unwrap().remove(0);
+    assert_eq!(crate::boundary_curves::patch_count(&back.kind, &back.inputs[0].items), Some(4));
+    let mut unsplit = back.clone();
+    if let Kind::Surface(crate::dialogs_surface::Surf::Patch { splits, .. }) = &mut unsplit.kind {
+        splits.clear();
+    }
+    assert_eq!(crate::boundary_curves::patch_count(&unsplit.kind, &unsplit.inputs[0].items), Some(3));
     assert_eq!(command["groups"], groups);
     assert_eq!(command["splits"], splits);
 }
@@ -7488,6 +7494,35 @@ fn split_face_dialog_splits_multiple_bodies_as_one_undo_step() {
     app.session.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(faces(&app, "A"), 6);
     assert_eq!(faces(&app, "B"), 6);
+}
+
+#[test]
+fn split_face_edit_adds_a_face_from_another_body_to_the_existing_feature() {
+    let mut app = app_with(json!([
+        {"command":"solid.box", "params":{"length":10,"width":10,"height":10,"corner":[0,-5,0],"body_name":"A"}},
+        {"command":"solid.box", "params":{"length":10,"width":10,"height":10,"corner":[20,-5,0],"body_name":"B"}},
+        {"command":"solid.split_face", "params":{"faces":[[4,-1,10]],"body":"A","plane":"XZ","name":"Cut"}}
+    ]));
+    let id = app.session.doc.find_feature("Cut").unwrap().id;
+    let marker = app.session.doc.marker;
+    let before = app.session.doc.feature_index(id).unwrap();
+    let mut dialog = crate::dialogs::for_feature(&app, id, marker).unwrap();
+    app.session.execute("timeline.roll_to", &json!({"position":before})).unwrap();
+    dialog.inputs[0].items = [("A", 4.0), ("B", 24.0)]
+        .into_iter()
+        .map(|(body, x)| crate::dialogs::face_sel_on(&app.session, Some(body), Vec3::new(x, -1.0, 10.0)).unwrap())
+        .collect();
+    let commands = apply_commands(&app, &dialog).unwrap();
+    assert_eq!(commands.len(), 1);
+    assert_eq!(commands[0].0, "timeline.redefine");
+    assert_eq!(commands[0].1["params"]["face_bodies"], json!(["A", "B"]));
+    app.session.execute("timeline.roll_to", &json!({"position":marker})).unwrap();
+    app.session.execute(&commands[0].0, &commands[0].1).unwrap();
+    assert_eq!(app.session.doc.find_feature("Cut").unwrap().id, id);
+    assert_eq!(app.session.doc.features.len(), 3);
+    for body in ["A", "B"] {
+        assert_eq!(app.session.model.state().body(body).unwrap().body.face_count(), 7);
+    }
 }
 
 /// #16400: Plane Through Three Points takes a point on a mesh body's surface, the exact point of

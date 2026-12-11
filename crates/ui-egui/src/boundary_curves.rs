@@ -144,6 +144,22 @@ pub(crate) fn patch_numbers(picks: &[Sel], groups: &[(Vec3, u32)], splits: &[sol
         .collect()
 }
 
+/// The number of active contour groups, including the second portion of a split.
+pub(crate) fn patch_count(kind: &Kind, picks: &[Sel]) -> Option<usize> {
+    let Kind::Surface(Surf::Patch { groups, splits, .. }) = kind else { return None };
+    if picks.is_empty() || picks.iter().any(|pick| !matches!(pick, Sel::Edge { .. })) {
+        return None;
+    }
+    let mut numbers: std::collections::BTreeSet<_> = patch_numbers(picks, groups, splits).into_iter().collect();
+    numbers.extend(
+        splits
+            .iter()
+            .filter(|split| picks.iter().any(|pick| matches!(pick, Sel::Edge { point, .. } if *point == split.edge.0)))
+            .map(|split| split.group),
+    );
+    Some(numbers.len())
+}
+
 fn patch_edges(inputs: &[SelInput], groups: &[(Vec3, u32)], splits: &[solidcraft_engine::doc::PatchSplit]) -> Vec<Listed> {
     let picks = items(inputs, 0);
     let mut listed = std::collections::BTreeMap::new();
@@ -623,7 +639,7 @@ pub(crate) fn draw_tags(app: &SolveApp, painter: &egui::Painter, proj: &crate::v
     let font = egui::FontId::proportional(t.font_small);
     for i in 0..d.inputs.len().min(2) {
         let picks = items(&d.inputs, i);
-        let mut listed = if let Kind::Surface(Surf::Patch { groups, splits, .. }) = &d.kind {
+        let listed = if let Kind::Surface(Surf::Patch { groups, splits, .. }) = &d.kind {
             if i == 0 { patch_edges(&d.inputs, groups, splits) } else { Vec::new() }
         } else {
             curves(&d.boundary_groups, s, &d.inputs, i)
@@ -631,10 +647,6 @@ pub(crate) fn draw_tags(app: &SolveApp, painter: &egui::Painter, proj: &crate::v
         let is_active = |c: &Listed| {
             d.patch_tag.as_ref().is_some_and(|tag| c.picks.iter().filter_map(|k| picks.get(*k)).any(|pick| crate::selection::same_item(pick, tag)))
         };
-        if patch && d.patch_tag.is_some() {
-            // Draw the active label last when tags overlap on short edges.
-            listed.sort_by_key(is_active);
-        }
         let mut tags = Vec::new();
         for c in listed {
             let active = is_active(&c);
@@ -646,6 +658,10 @@ pub(crate) fn draw_tags(app: &SolveApp, painter: &egui::Painter, proj: &crate::v
                 tags.push((c.name, active, middle(s, &sels)));
                 continue;
             };
+            if !sels.iter().any(|sel| matches!(sel, Sel::Edge { point, .. } if splits.iter().any(|split| split.edge.0 == *point))) {
+                tags.push((c.name, active, middle(s, &sels)));
+                continue;
+            }
             let world = crate::open_meshing::session_world(s);
             for &sel in &sels {
                 let split = match sel {
@@ -664,8 +680,16 @@ pub(crate) fn draw_tags(app: &SolveApp, painter: &egui::Painter, proj: &crate::v
                 }
             }
         }
-        for (name, active, point) in tags {
-            let Some(at) = point.and_then(|p| proj.to_screen(p)) else { continue };
+        // A split portion can share a number with another portion or a whole edge.
+        // Prefer a visible active tag when a number has more than one candidate.
+        let mut visible: Vec<_> = tags.into_iter().filter_map(|(name, active, point)| Some((name, active, proj.to_screen(point?)?))).collect();
+        if patch {
+            visible.sort_by_key(|(_, active, _)| !active);
+            let mut drawn = std::collections::BTreeSet::new();
+            visible.retain(|(name, _, _)| drawn.insert(name.clone()));
+            visible.sort_by_key(|(_, active, _)| *active);
+        }
+        for (name, active, at) in visible {
             let face = if active { crate::ui_kit::type_face::bold(t.font_small) } else { font.clone() };
             let (ink, fill) = if active { (t.on_accent, t.accent) } else { (t.accent, t.glyph_bg) };
             let galley = painter.layout_no_wrap(name.clone(), face, ink);

@@ -5226,7 +5226,11 @@ fn pick_text(
         } else if !inp.multi {
             inp.items.first().map(|item| selection_label(s, names, d, inp, item)).unwrap_or_default()
         } else {
-            let count = if i == 0 { shell_count.or(frame_rows).unwrap_or(inp.items.len()) } else { inp.items.len() };
+            let count = if i == 0 {
+                shell_count.or(frame_rows).or_else(|| crate::boundary_curves::patch_count(&d.kind, &inp.items)).unwrap_or(inp.items.len())
+            } else {
+                inp.items.len()
+            };
             tr!("dialog.selected_count", count = &count.to_string())
         }
     } else {
@@ -9194,7 +9198,19 @@ pub fn apply_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>
             return Err("an edit changes one feature: pick the points of one sketch, or one place on a face".into());
         }
         if cmds.len() > 1 && matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::SplitFace)) {
-            return Err("pick faces of one body".into());
+            // An edit keeps the existing feature and gives each picked face its own body.
+            let mut faces = Vec::new();
+            let mut face_bodies = Vec::new();
+            for (_, group) in &cmds {
+                let body = group.get("body").and_then(Value::as_str).ok_or("the picked faces need a body")?;
+                let picked = group.get("faces").and_then(Value::as_array).ok_or("pick faces to split")?;
+                faces.extend(picked.iter().cloned());
+                face_bodies.extend(std::iter::repeat_n(body.to_owned(), picked.len()));
+            }
+            let params = cmds.first_mut().and_then(|(_, params)| params.as_object_mut()).ok_or("missing split parameters")?;
+            params.remove("body");
+            params.insert("faces".into(), json!(faces));
+            params.insert("face_bodies".into(), json!(face_bodies));
         }
         let (cmd, mut params) = cmds.into_iter().next().ok_or("nothing to apply")?;
         if let Some(feature) = app.session.doc.feature(id) {

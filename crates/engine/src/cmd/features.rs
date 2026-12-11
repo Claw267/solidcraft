@@ -6283,15 +6283,41 @@ fn plane_angle_from_line(s: &mut Session, p: &Value, cmd: &str) -> Result<Value>
 
 fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.split_face";
-    let faces = face_points(s, p, cmd)?;
-    let picked = faces_body(s, p, &faces);
+    let face_bodies = string_list(cmd, p, "face_bodies")?;
+    let (faces, picked) = if face_bodies.is_empty() {
+        let faces = face_points(s, p, cmd)?;
+        let picked = Some(faces_body(s, p, &faces));
+        (faces, picked)
+    } else {
+        if p.get("body").is_some_and(|body| !body.is_null()) {
+            return Err(bad(cmd, "give `body` or `face_bodies`, not both"));
+        }
+        let refs = p.get("faces").and_then(Value::as_array).ok_or_else(|| bad(cmd, "`faces` must be a list of points or face names"))?;
+        if refs.len() != face_bodies.len() || refs.len() > 1000 {
+            return Err(bad(cmd, "`face_bodies` must name one body per face, up to 1000 faces"));
+        }
+        let faces = refs
+            .iter()
+            .zip(&face_bodies)
+            .map(|(value, body)| {
+                if s.model.state().body(body).is_none() {
+                    return Err(bad(cmd, format!("no body `{body}`")));
+                }
+                super::face::face_ref(s, value, Some(body), cmd)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        (faces, None)
+    };
+    let body = picked.as_ref().and_then(|picked| picked.body.clone()).map(BodyName);
+    let face_bodies: Vec<_> = face_bodies.into_iter().map(BodyName).collect();
     let xy = || solidcraft_doc::PlaneRef::Origin { name: "XY".into() };
     let kind = if let Some(t) = p.get("tool").filter(|t| !t.is_null()) {
         let tb = t.get("body").and_then(Value::as_str).ok_or_else(|| bad(cmd, "`tool.body` must name a body"))?.to_string();
         let point = t.get("point").and_then(crate::params::vec3).ok_or_else(|| bad(cmd, "`tool.point` must be [x, y, z] on the tool face"))?;
         FeatureKind::SplitFace {
             faces: faces.into_iter().map(FacePick).collect(),
-            body: picked.body.clone().map(BodyName),
+            body,
+            face_bodies,
             plane: xy(),
             tool: Some(solidcraft_doc::FaceAt { body: BodyName(tb), point: Position(point) }),
             sketch: None,
@@ -6327,7 +6353,8 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
         };
         FeatureKind::SplitFace {
             faces: faces.into_iter().map(FacePick).collect(),
-            body: picked.body.clone().map(BodyName),
+            body,
+            face_bodies,
             plane: xy(),
             tool: None,
             sketch: Some(SketchId(sketch)),
@@ -6340,7 +6367,8 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
         let plane = plane_param(s, p.get("plane"), cmd)?;
         FeatureKind::SplitFace {
             faces: faces.into_iter().map(FacePick).collect(),
-            body: picked.body.clone().map(BodyName),
+            body,
+            face_bodies,
             plane,
             tool: None,
             sketch: None,
@@ -6350,7 +6378,10 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
             drawn_polylines: false,
         }
     };
-    add_face_feature(&picked, s, p, kind)
+    match picked {
+        Some(picked) => add_face_feature(&picked, s, p, kind),
+        None => add_feature(s, p, kind),
+    }
 }
 
 fn split_body(s: &mut Session, p: &Value) -> Result<Value> {

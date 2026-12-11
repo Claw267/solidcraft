@@ -2106,7 +2106,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
                 vec![crate::dialogs::face_sel(s, face.point.0).into_iter().collect(), picked],
             )
         }
-        FeatureKind::SplitFace { faces, body, plane, tool, sketch, loops, .. } => {
+        FeatureKind::SplitFace { faces, body, face_bodies, plane, tool, sketch, loops, .. } => {
             // The splitting tool: a plane, a face, or the sketch whose curves divide the face
             // (#17555). A sketch that is gone keeps its place in the kept values, as before.
             let tool_pick = sketch.and_then(|sketch| sketch_tool(app, sketch.0));
@@ -2121,7 +2121,12 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
                 Some(sel) => vec![sel],
                 None => tool_sel(app, plane, tool.as_ref()).into_iter().collect(),
             };
-            (Surf::SplitFace, vec![crate::dialogs::body_face_sels(s, body.as_deref(), faces), tool_items])
+            let face_items = if face_bodies.is_empty() {
+                crate::dialogs::body_face_sels(s, body.as_deref(), faces)
+            } else {
+                faces.iter().zip(face_bodies).filter_map(|(face, name)| crate::dialogs::face_sel_on(s, Some(name.as_ref()), face.0)).collect()
+            };
+            (Surf::SplitFace, vec![face_items, tool_items])
         }
         _ => return None,
     };
