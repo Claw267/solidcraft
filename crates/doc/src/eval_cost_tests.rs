@@ -11732,6 +11732,8 @@ fn planar_surface_loft_rail_in_moved_component_recomputes_and_matches_fresh() {
                 rail_fit: RailFit::Stretch,
                 adapt_guide: false,
                 guide_alignment: None,
+                centerline: None,
+                merge_tangent: false,
                 faced: true,
                 stays_surface: true,
                 connectors: Vec::new(),

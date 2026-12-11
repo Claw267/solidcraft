@@ -476,8 +476,8 @@ pub use iso::MAX_ISO_COUNT;
 pub use iso::iso_curves;
 pub use iso::iso_grid;
 pub use loft_blend::loft_blend;
-pub use loft_centerline::loft_along_centerline;
 pub use loft_centerline::loft_rail_runs_through_middles;
+pub use loft_centerline::{loft_along_centerline, loft_sheet_along_centerline};
 pub use loft_shape::{
     LoftArrowsGiven, LoftEndFrame, LoftLeave, LoftPoint, LoftShape, LoftShown, loft_arrow_angle, loft_end_arrows, loft_outline_lengths,
     loft_outline_place, loft_paired_points, loft_section_point, profile_curve_fraction, profile_curve_point,
@@ -771,7 +771,6 @@ pub use surfaces::loft_section_closed;
 pub use surfaces::loft_section_spans_plane;
 pub use surfaces::loft_sheet;
 pub use surfaces::loft_sheet_planar_g1;
-pub use surfaces::loft_sheet_shaped;
 pub use surfaces::loft_sheet_space_with_rails;
 pub use surfaces::loft_sheet_space_with_rails_joined;
 pub use surfaces::loft_sheet_space_with_rails_legacy_sides;
@@ -799,6 +798,7 @@ pub use surfaces::sweep_sheet_with;
 pub use surfaces::thicken_opposite_sides;
 pub use surfaces::unstitch;
 pub use surfaces::{check_round_picks, rounded_parts};
+pub use surfaces::{loft_sheet_merge_tangent, loft_sheet_shaped};
 pub use sweep_path::RailFit;
 pub use sweep_path::SweepControl;
 pub use sweep_path::SweepOrientation;

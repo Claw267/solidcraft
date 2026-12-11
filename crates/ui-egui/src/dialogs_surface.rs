@@ -142,6 +142,8 @@ crate::dialog_descriptor::dialog_descriptors! {
             /// rail fits).
             Loft {
                 rail_fit: usize,
+                rail_type: usize,
+                merge_tangent: bool,
                 /// How smoothly each end meets its section's extrusion or the face beside its
                 /// edges (#20545), [first, last].
                 continuity: [Continuity; 2],
@@ -517,7 +519,15 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         },
         "surface.revolve" => Surf::Revolve { angle: "360 deg".into(), symmetric: false, axis: None },
         "surface.sweep" => Surf::Sweep(crate::dialogs_sweep::SweepOpts::default()),
-        "surface.loft" => Surf::Loft { rail_fit: 0, continuity: [Continuity::G0; 2], crown: [0.0; 2], adapt_guide: false, guide_alignment: None },
+        "surface.loft" => Surf::Loft {
+            rail_fit: 0,
+            rail_type: 0,
+            merge_tangent: false,
+            continuity: [Continuity::G0; 2],
+            crown: [0.0; 2],
+            adapt_guide: false,
+            guide_alignment: None,
+        },
         "surface.blend" => Surf::Blend { continuity: [Continuity::G1; 2], bulge: [0.0, 0.0], stitch: false },
         "surface.boundary" => Surf::Boundary { continuity: Continuity::G1, join: false, curves: Vec::new() },
         "surface.patch" => Surf::Patch { continuity: Continuity::G0, edges: Vec::new(), groups: Vec::new(), splits: Vec::new() },
@@ -759,10 +769,12 @@ pub(crate) fn rows(
             );
         }
         Surf::Sweep(opts) => enter |= crate::dialogs_sweep::rows(host, opts, "ss"),
-        Surf::Loft { rail_fit, continuity, crown, adapt_guide, guide_alignment } => {
+        Surf::Loft { rail_fit, rail_type, merge_tangent, continuity, crown, adapt_guide, guide_alignment } => {
+            crate::dialogs_sweep::rail_type_row(host, "sl", rail_type);
+            let centerline = crate::dialogs_sweep::is_centerline(*rail_type);
             loft_continuity_rows(host, "sl", continuity);
             let [from, to] = continuity;
-            let guided = inputs.iter().skip(1).any(|input| !input.items.is_empty());
+            let guided = !centerline && inputs.iter().skip(1).any(|input| !input.items.is_empty());
             if guided {
                 let initial = guide_alignment.unwrap_or([*adapt_guide; 2]);
                 let [mut start, mut end] = initial;
@@ -776,15 +788,34 @@ pub(crate) fn rows(
                     *guide_alignment = Some([start, end]);
                 }
             }
-            let maximum = if guided { 2.0 } else { 3.0 };
-            let [from_crown, to_crown] = crown;
-            if *from != Continuity::G0 {
-                enter |= render(host, [Field::numeric("sl_from_bulge", Numeric::Number("Start bulge", from_crown, -0.9..=maximum, 0.01, ""))]);
+            if !centerline {
+                let [from_crown, to_crown] = crown;
+                for (id, leaving, amount, weight_label, bulge_label) in [
+                    ("sl_from_bulge", *from, from_crown, "ui.surface_loft_start_tangent_weight", "Start bulge"),
+                    ("sl_to_bulge", *to, to_crown, "ui.surface_loft_end_tangent_weight", "End bulge"),
+                ] {
+                    if leaving == Continuity::G0 {
+                        continue;
+                    }
+                    if guided {
+                        let initial = 1.0 + *amount;
+                        let mut weight = initial;
+                        enter |= render(host, [Field::numeric(id, Numeric::Number(weight_label, &mut weight, 0.1..=3.0, 0.01, ""))]);
+                        if weight != initial {
+                            *amount = weight - 1.0;
+                        }
+                    } else {
+                        enter |= render(host, [Field::numeric(id, Numeric::Number(bulge_label, amount, -0.9..=3.0, 0.01, ""))]);
+                    }
+                }
+                crate::dialogs_sweep::rail_fit_row(host, "sl", rail_fit);
+                if !guided
+                    && *continuity == [Continuity::G0; 2]
+                    && inputs.first().is_none_or(|input| input.items.iter().all(|pick| !matches!(pick, Sel::Edge { .. })))
+                {
+                    render(host, [Field::toggle("sl_merge_tangent", "ui.surface_loft_merge_tangent", merge_tangent)]);
+                }
             }
-            if *to != Continuity::G0 {
-                enter |= render(host, [Field::numeric("sl_to_bulge", Numeric::Number("End bulge", to_crown, -0.9..=maximum, 0.01, ""))]);
-            }
-            crate::dialogs_sweep::rail_fit_row(host, "sl", rail_fit);
         }
         Surf::SplitFace | Surf::RefinedWeld | Surf::Unstitch | Surf::ReverseNormal => {}
     }
@@ -1080,7 +1111,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             crate::dialogs_sweep::params(app, opts, items(inputs, 2).first(), &[items(inputs, 3), items(inputs, 4)], &mut p)?;
             ("surface.sweep", p)
         }
-        Surf::Loft { rail_fit, continuity, crown, adapt_guide, guide_alignment } => {
+        Surf::Loft { rail_fit, rail_type, merge_tangent, continuity, crown, adapt_guide, guide_alignment } => {
             need(0, "the sections")?;
             // Each picked profile is a section, and so is each chain of picked curves (those of
             // one sketch that meet end to end), in the order of their first pick: two sections
@@ -1122,8 +1153,14 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
                 p["crown"] = json!(crown);
             }
             let rails: Vec<&[Sel]> = (1..inputs.len()).map(|i| items(inputs, i)).collect();
-            crate::dialogs_sweep::rail_params(app, *rail_fit, &rails, &mut p)?;
-            if rails.iter().any(|rail| !rail.is_empty()) && *continuity != [Continuity::G0; 2] {
+            let guided = crate::dialogs_sweep::rail_params(app, *rail_fit, &rails, &mut p)?;
+            let centerline = crate::dialogs_sweep::is_centerline(*rail_type);
+            if centerline {
+                crate::dialogs_sweep::rails_as_centerline(&mut p)?;
+            } else if *merge_tangent && !guided && *continuity == [Continuity::G0; 2] && picks.iter().all(|pick| !matches!(pick, Sel::Edge { .. })) {
+                p["merge_tangent"] = json!(true);
+            }
+            if guided && !centerline && *continuity != [Continuity::G0; 2] {
                 if let Some([first, last]) = *guide_alignment {
                     let [start, end] = *continuity;
                     p["guide_alignment"] =
@@ -1730,7 +1767,20 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
             }
             (Surf::Boundary { continuity: g, join: *operation == solidcraft_engine::doc::Operation::Join, curves: settings }, fill)
         }
-        FeatureKind::SurfaceLoft { sections, rails, rail_fit, continuity, crown, adapt_guide, guide_alignment, connectors, leave, .. } => {
+        FeatureKind::SurfaceLoft {
+            sections,
+            rails,
+            rail_fit,
+            continuity,
+            crown,
+            adapt_guide,
+            guide_alignment,
+            centerline,
+            merge_tangent,
+            connectors,
+            leave,
+            ..
+        } => {
             crate::loft_handles::restore(&mut kept, connectors, leave);
             let picked: Vec<Sel> = sections
                 .iter()
@@ -1742,10 +1792,13 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
                     }
                 })
                 .collect();
-            let fill = std::iter::once(picked).chain(crate::dialogs_sweep::rail_sels(rails, s.active_sketch)).collect();
+            let paths = centerline.as_ref().map(std::slice::from_ref).unwrap_or(rails.as_slice());
+            let fill = std::iter::once(picked).chain(crate::dialogs_sweep::rail_sels(paths, s.active_sketch)).collect();
             (
                 Surf::Loft {
                     rail_fit: crate::dialogs_sweep::rail_fit_index(*rail_fit),
+                    rail_type: crate::dialogs_sweep::rail_type_index(centerline.is_some()),
+                    merge_tangent: *merge_tangent,
                     continuity: *continuity,
                     crown: *crown,
                     adapt_guide: *adapt_guide,

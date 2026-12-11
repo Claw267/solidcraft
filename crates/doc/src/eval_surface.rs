@@ -921,6 +921,8 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             rail_fit,
             adapt_guide,
             guide_alignment,
+            centerline,
+            merge_tangent,
             faced,
             stays_surface,
             connectors,
@@ -934,6 +936,16 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             // Connectors and end angles (#16528) go where the plain loft does: planar sketch
             // sections, both ends g0.
             let leaving = crate::LoftEndLeave::any_set(leave);
+            if centerline.is_some() && (!planar || !rails.is_empty() || *continuity != [G0; 2] || !connectors.is_empty() || leaving || *merge_tangent)
+            {
+                return Err(DocError::Invalid(
+                    "a surface loft with a centerline needs closed planar sketch sections, G0 ends, and no rails, connectors or tangent edge merge"
+                        .into(),
+                ));
+            }
+            if *merge_tangent && (!planar || !rails.is_empty() || *continuity != [G0; 2]) {
+                return Err(DocError::Invalid("merging tangent edges needs planar sketch sections, G0 ends and no guide".into()));
+            }
             if !connectors.is_empty() || leaving {
                 if !planar {
                     return Err(DocError::Invalid(
@@ -1050,7 +1062,14 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 secs.push((ss.plane, chain));
                 sketches.push(ss);
             }
-            let body = if let Some((at, end_crown)) = tangent_end {
+            let body = if let Some(line) = centerline {
+                if !secs.iter().all(|(_, chain)| kernel::loft_section_closed(chain)) {
+                    return Err(DocError::Invalid("a loft with a centerline needs closed sections".into()));
+                }
+                let loops: Vec<_> = secs.iter().map(|(p, c)| (*p, cad_values::Loop2 { segs: c.clone() })).collect();
+                let start = loops.first().map_or(Vec3::ZERO, |(p, l)| p.to_world(l.centroid()));
+                kernel::loft_sheet_along_centerline(&loops, &super::centerline_segments(doc, st, line, f.component, start)?)?
+            } else if let Some((at, end_crown)) = tangent_end {
                 let pair: &[(Plane, Vec<Seg2>); 2] =
                     secs.as_slice().try_into().map_err(|_| DocError::Invalid("a G1 loft needs two sections".into()))?;
                 if !pair.iter().all(|(_, chain)| kernel::loft_section_closed(chain)) {
@@ -1075,7 +1094,11 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 let shape = super::loft_shape::kernel_shape(connectors, leave, &shaped)?;
                 // The pieces of one drawn curve are one curve for the loft (#17014); with `faced`
                 // off, each wall along its skinned surface's normal, as designs saved before it.
-                kernel::loft_sheet_shaped(&secs, &joins, &rails, fit, *faced, &shape)?
+                if *merge_tangent {
+                    kernel::loft_sheet_merge_tangent(&secs, &joins, *faced, &shape)?
+                } else {
+                    kernel::loft_sheet_shaped(&secs, &joins, &rails, fit, *faced, &shape)?
+                }
             };
             // Each wall named by the section curves it runs between, as a loft's sides are.
             let loops: Vec<cad_values::Loop2> = secs.iter().map(|(_, c)| cad_values::Loop2 { segs: c.clone() }).collect();

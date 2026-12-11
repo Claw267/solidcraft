@@ -704,6 +704,28 @@ pub(super) fn surface_loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKin
     {
         return Err(bad(cmd, "guide alignment needs one guide and G1 or G2 at each aligned end"));
     }
+    let centerline = super::features::loft_centerline(s, p, cmd)?;
+    let merge_tangent = match p.get("merge_tangent") {
+        None | Some(Value::Null) => false,
+        Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`merge_tangent` must be true or false"))?,
+    };
+    let sketch_sections = sections.iter().all(|section| section.body.is_none());
+    if centerline.is_some()
+        && (!sketch_sections
+            || !rails.is_empty()
+            || continuity != [Continuity::G0; 2]
+            || !connectors.is_empty()
+            || solidcraft_doc::LoftEndLeave::any_set(&leave)
+            || merge_tangent)
+    {
+        return Err(bad(
+            cmd,
+            "a surface loft with a centerline needs closed planar sketch sections, G0 ends, and no rails, connectors or tangent edge merge",
+        ));
+    }
+    if merge_tangent && (!sketch_sections || !rails.is_empty() || continuity != [Continuity::G0; 2]) {
+        return Err(bad(cmd, "merging tangent edges needs planar sketch sections, G0 ends and no guide"));
+    }
     let sampled_ends = match p.get("sampled_ends") {
         None | Some(Value::Null) => false,
         Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`sampled_ends` must be true or false"))?,
@@ -716,6 +738,8 @@ pub(super) fn surface_loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKin
         rail_fit,
         adapt_guide,
         guide_alignment,
+        centerline,
+        merge_tangent,
         faced,
         stays_surface,
         connectors,

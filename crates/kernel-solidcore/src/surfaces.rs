@@ -1781,6 +1781,32 @@ pub fn loft_sheet_shaped(
     lofted_sheet(sections, Some(joins), rails, fit, faced, shape)
 }
 
+/// A planar-section loft that makes a single run out of adjacent tangent section segments.
+pub fn loft_sheet_merge_tangent(sections: &[(Plane, Vec<Seg2>)], joins: &[Vec<bool>], faced: bool, shape: &LoftShape) -> Result<Body> {
+    let closed = sheet_sections_closed(sections)?;
+    let joins: Vec<Vec<bool>> = sections
+        .iter()
+        .enumerate()
+        .map(|(section, (_, chain))| {
+            chain
+                .iter()
+                .enumerate()
+                .map(|(index, current)| {
+                    if index == 0 && !closed {
+                        return false;
+                    }
+                    if joins.get(section).and_then(|row| row.get(index)).copied().unwrap_or(false) {
+                        return true;
+                    }
+                    let previous = &chain[(index + chain.len() - 1) % chain.len()];
+                    chain.len() > 1 && solidcore_ops::sweep::loft_section_tangent_join(previous, current)
+                })
+                .collect()
+        })
+        .collect();
+    loft_sheet_shaped(sections, &joins, &[], crate::RailFit::Scale, faced, shape)
+}
+
 /// [`loft_sheet_shaped`] whose ends meet the straight extrusion of their section square to its
 /// plane (#20545), as a solid loft's do ([`LoftShape::continuity`]): `continuity[e]` `g0` passes
 /// through that section, `g1` leaves it square to its plane, `g2` also with no bend across it,
@@ -3680,6 +3706,22 @@ mod tests {
         assert!(tube.is_surface());
         let want = 2.0 * PI * 2.0 * 10.0;
         assert!(rel(area(&tube), want) < 2e-3, "{} vs {want}", area(&tube)); // (measured on meshes)
+    }
+
+    #[test]
+    fn loft_can_merge_tangent_walls_and_keep_a_corner() {
+        let arc = Seg2::Arc { center: Vec2::new(10.0, 10.0), radius: 10.0, start: -std::f64::consts::FRAC_PI_2, sweep: std::f64::consts::FRAC_PI_2 };
+        let straight = Seg2::Line { a: Vec2::ZERO, b: arc.start() };
+        let corner = Seg2::Line { a: arc.end(), b: Vec2::new(25.0, 10.0) };
+        let chain = vec![straight, arc, corner];
+        let sections = [(Plane::XY, chain.clone()), (Plane::XY.offset(5.0), chain)];
+        let joins = [vec![false; 3], vec![false; 3]];
+        let shape = LoftShape::default();
+        let separate = loft_sheet_shaped(&sections, &joins, &[], crate::RailFit::Scale, true, &shape).unwrap();
+        let merged = loft_sheet_merge_tangent(&sections, &joins, true, &shape).unwrap();
+        assert_eq!(separate.face_count(), 3);
+        assert!(merged.is_surface());
+        assert_eq!(merged.face_count(), 2);
     }
 
     /// A sheet lofted through three open sections of two cubics each, meeting tangent at x = 5

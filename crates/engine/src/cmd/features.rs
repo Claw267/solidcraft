@@ -8256,7 +8256,7 @@ pub(super) fn loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKind> {
 /// A loft's `centerline` (`{sketch, curves}`): one chain of curves of one sketch, saved as a
 /// guide rail is. What the chain must be (lines and arcs, crossing every section's plane) is the
 /// design's evaluation to check.
-fn loft_centerline(s: &Session, p: &Value, cmd: &str) -> Result<Option<SweepRail>> {
+pub(super) fn loft_centerline(s: &Session, p: &Value, cmd: &str) -> Result<Option<SweepRail>> {
     let given = match p.get("centerline") {
         None | Some(Value::Null) => return Ok(None),
         Some(v @ Value::Object(_)) => v,
