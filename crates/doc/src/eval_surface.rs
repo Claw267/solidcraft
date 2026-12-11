@@ -920,6 +920,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             rails,
             rail_fit,
             adapt_guide,
+            guide_alignment,
             faced,
             stays_surface,
             connectors,
@@ -990,7 +991,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 if !rail_fit.is_scale() {
                     return Err(DocError::Invalid("a guided G1/G2 surface loft needs Scale guide fit".into()));
                 }
-                let body = guided_continuity_loft(doc, st, f, sections, *continuity, *crown, rails, *adapt_guide)?;
+                let body = guided_continuity_loft(doc, st, f, sections, *continuity, *crown, rails, (*adapt_guide, *guide_alignment))?;
                 push_sheet(st, f, numbered(body));
                 stays_a_surface(st, *stays_surface);
                 return Ok(());
@@ -1967,9 +1968,9 @@ fn guided_continuity_loft(
     continuity: [kernel::Continuity; 2],
     crown: [f64; 2],
     rails: &[crate::SweepRail],
-    adapt_guide: bool,
+    alignment: (bool, Option<[bool; 2]>),
 ) -> Result<kernel::Body> {
-    let (resolved, path) = guided_loft_inputs(doc, st, f, sections, continuity, crown, rails, adapt_guide)?;
+    let (resolved, path) = guided_loft_inputs(doc, st, f, sections, continuity, crown, rails, alignment)?;
     let guide = kernel::BoundaryCurve {
         label: "Guide".into(),
         source: kernel::CurveSource::ExactPath(&path),
@@ -1981,10 +1982,13 @@ fn guided_continuity_loft(
 
 /// Display points of the exact adapted rail, resolved from the state before the loft.
 pub fn adapted_loft_guide(doc: &Document, st: &ModelState, f: &Feature) -> Result<Option<Vec<Vec3>>> {
-    let FeatureKind::SurfaceLoft { sections, continuity, crown, rails, adapt_guide: true, .. } = &f.kind else {
+    let FeatureKind::SurfaceLoft { sections, continuity, crown, rails, adapt_guide, guide_alignment, .. } = &f.kind else {
         return Ok(None);
     };
-    let (_, path) = guided_loft_inputs(doc, st, f, sections, *continuity, *crown, rails, true)?;
+    if !guide_alignment.map_or(*adapt_guide, |ends| ends.contains(&true)) {
+        return Ok(None);
+    }
+    let (_, path) = guided_loft_inputs(doc, st, f, sections, *continuity, *crown, rails, (*adapt_guide, *guide_alignment))?;
     Ok(Some(path.points()))
 }
 
@@ -1996,7 +2000,7 @@ fn guided_loft_inputs(
     continuity: [kernel::Continuity; 2],
     crown: [f64; 2],
     rails: &[crate::SweepRail],
-    adapt_guide: bool,
+    alignment: (bool, Option<[bool; 2]>),
 ) -> Result<(Vec<Resolved>, kernel::PointPath)> {
     use kernel::Continuity::{G0, G1, G2};
     let mut resolved = Vec::with_capacity(sections.len());
@@ -2056,7 +2060,11 @@ fn guided_loft_inputs(
         Some(path) => path,
         None => kernel::PointPath { pieces: vec![kernel::PathPiece::Segs(super::path_segments_at(curves, start, None)?)] },
     };
-    let path = if adapt_guide { kernel::adapt_boundary_guide(&path, &network_curves(&resolved))? } else { path };
+    let path = match alignment {
+        (_, Some(ends)) if ends.contains(&true) => kernel::align_boundary_guide(&path, &network_curves(&resolved), ends)?,
+        (true, None) => kernel::adapt_boundary_guide(&path, &network_curves(&resolved))?,
+        _ => path,
+    };
     Ok((resolved, path))
 }
 

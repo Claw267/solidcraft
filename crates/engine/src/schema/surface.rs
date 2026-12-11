@@ -954,6 +954,9 @@ pub struct SurfaceLoftParams {
     /// Adapt the guide copy at planar G1/G2 ends. Default: false.
     #[serde(default)]
     pub adapt_guide: Option<bool>,
+    /// Align the guide at [first, last] in section order. Overrides legacy planar adaptation.
+    #[serde(default)]
+    pub guide_alignment: Option<[bool; 2]>,
     /// Through planar sketch sections, the walls face out of the region closed sections bound,
     /// as `solid.loft`'s faces do, and along an open section's direction crossed with its sketch
     /// normal, as `surface.extrude`'s. Default: true. False keeps each wall along its skinned

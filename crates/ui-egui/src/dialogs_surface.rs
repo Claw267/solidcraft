@@ -147,6 +147,7 @@ crate::dialog_descriptor::dialog_descriptors! {
                 continuity: [Continuity; 2],
                 crown: [f64; 2],
                 adapt_guide: bool,
+                guide_alignment: Option<[bool; 2]>,
             },
             /// `continuity`: each end's, [from, to]; `bulge`: how
             /// full each end leaves (0 is the plain bridge); `stitch`: sew the blend onto both bodies.
@@ -516,7 +517,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         },
         "surface.revolve" => Surf::Revolve { angle: "360 deg".into(), symmetric: false, axis: None },
         "surface.sweep" => Surf::Sweep(crate::dialogs_sweep::SweepOpts::default()),
-        "surface.loft" => Surf::Loft { rail_fit: 0, continuity: [Continuity::G0; 2], crown: [0.0; 2], adapt_guide: false },
+        "surface.loft" => Surf::Loft { rail_fit: 0, continuity: [Continuity::G0; 2], crown: [0.0; 2], adapt_guide: false, guide_alignment: None },
         "surface.blend" => Surf::Blend { continuity: [Continuity::G1; 2], bulge: [0.0, 0.0], stitch: false },
         "surface.boundary" => Surf::Boundary { continuity: Continuity::G1, join: false, curves: Vec::new() },
         "surface.patch" => Surf::Patch { continuity: Continuity::G0, edges: Vec::new(), groups: Vec::new(), splits: Vec::new() },
@@ -758,12 +759,22 @@ pub(crate) fn rows(
             );
         }
         Surf::Sweep(opts) => enter |= crate::dialogs_sweep::rows(host, opts, "ss"),
-        Surf::Loft { rail_fit, continuity, crown, adapt_guide } => {
+        Surf::Loft { rail_fit, continuity, crown, adapt_guide, guide_alignment } => {
             loft_continuity_rows(host, "sl", continuity);
             let [from, to] = continuity;
             let guided = inputs.iter().skip(1).any(|input| !input.items.is_empty());
-            if guided && [*from, *to] != [Continuity::G0; 2] {
-                render(host, [Field::toggle("sl_adapt_guide", "ui.surface_loft_adapt_guide", adapt_guide)]);
+            if guided {
+                let initial = guide_alignment.unwrap_or([*adapt_guide; 2]);
+                let [mut start, mut end] = initial;
+                if matches!(from, Continuity::G1 | Continuity::G2) {
+                    render(host, [Field::toggle("sl_align_start_guide", "ui.surface_loft_align_start_guide", &mut start)]);
+                }
+                if matches!(to, Continuity::G1 | Continuity::G2) {
+                    render(host, [Field::toggle("sl_align_end_guide", "ui.surface_loft_align_end_guide", &mut end)]);
+                }
+                if [start, end] != initial {
+                    *guide_alignment = Some([start, end]);
+                }
             }
             let maximum = if guided { 2.0 } else { 3.0 };
             let [from_crown, to_crown] = crown;
@@ -1069,7 +1080,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             crate::dialogs_sweep::params(app, opts, items(inputs, 2).first(), &[items(inputs, 3), items(inputs, 4)], &mut p)?;
             ("surface.sweep", p)
         }
-        Surf::Loft { rail_fit, continuity, crown, adapt_guide } => {
+        Surf::Loft { rail_fit, continuity, crown, adapt_guide, guide_alignment } => {
             need(0, "the sections")?;
             // Each picked profile is a section, and so is each chain of picked curves (those of
             // one sketch that meet end to end), in the order of their first pick: two sections
@@ -1112,8 +1123,14 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             }
             let rails: Vec<&[Sel]> = (1..inputs.len()).map(|i| items(inputs, i)).collect();
             crate::dialogs_sweep::rail_params(app, *rail_fit, &rails, &mut p)?;
-            if *adapt_guide && *continuity != [Continuity::G0; 2] && rails.iter().any(|rail| !rail.is_empty()) {
-                p["adapt_guide"] = json!(true);
+            if rails.iter().any(|rail| !rail.is_empty()) && *continuity != [Continuity::G0; 2] {
+                if let Some([first, last]) = *guide_alignment {
+                    let [start, end] = *continuity;
+                    p["guide_alignment"] =
+                        json!([first && matches!(start, Continuity::G1 | Continuity::G2), last && matches!(end, Continuity::G1 | Continuity::G2)]);
+                } else if *adapt_guide {
+                    p["adapt_guide"] = json!(true);
+                }
             }
             // Connectors and end leaves set with the canvas handles (#16528).
             crate::loft_handles::shape_params(extra, count, &mut p);
@@ -1713,7 +1730,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
             }
             (Surf::Boundary { continuity: g, join: *operation == solidcraft_engine::doc::Operation::Join, curves: settings }, fill)
         }
-        FeatureKind::SurfaceLoft { sections, rails, rail_fit, continuity, crown, adapt_guide, connectors, leave, .. } => {
+        FeatureKind::SurfaceLoft { sections, rails, rail_fit, continuity, crown, adapt_guide, guide_alignment, connectors, leave, .. } => {
             crate::loft_handles::restore(&mut kept, connectors, leave);
             let picked: Vec<Sel> = sections
                 .iter()
@@ -1732,6 +1749,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
                     continuity: *continuity,
                     crown: *crown,
                     adapt_guide: *adapt_guide,
+                    guide_alignment: *guide_alignment,
                 },
                 fill,
             )
@@ -2073,7 +2091,9 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
 
 /// The guide actually used by the current loft preview, in the same coordinates as the preview body.
 pub(crate) fn loft_guides(app: &crate::SolveApp) -> &[Vec<Vec3>] {
-    if matches!(app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Surface(Surf::Loft { adapt_guide: true, .. })))
+    if matches!(app.dialog.as_ref().map(|d| &d.kind),
+        Some(Kind::Surface(Surf::Loft { adapt_guide, guide_alignment, .. }))
+            if guide_alignment.map_or(*adapt_guide, |ends| ends.contains(&true)))
         && app.preview.active
         && !app.preview.busy
         && !app.preview.rolled_back

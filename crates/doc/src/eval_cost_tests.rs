@@ -11731,6 +11731,7 @@ fn planar_surface_loft_rail_in_moved_component_recomputes_and_matches_fresh() {
                 rails: vec![SweepRail { sketch: SketchId(rail), curves: vec!["arc".into()] }],
                 rail_fit: RailFit::Stretch,
                 adapt_guide: false,
+                guide_alignment: None,
                 faced: true,
                 stays_surface: true,
                 connectors: Vec::new(),

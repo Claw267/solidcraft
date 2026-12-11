@@ -3710,6 +3710,9 @@ pub enum FeatureKind {
         /// Adapt a guide copy to the planar supports at its conditioned ends.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         adapt_guide: bool,
+        /// Match the guide's derivatives at the selected supports, in section order.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        guide_alignment: Option<[bool; 2]>,
         /// The walls through planar sketch sections face the side Surface Extrude's would at the
         /// first section: out of the region closed sections bound, as a solid loft's faces do,
         /// and along an open section's direction crossed with its sketch normal. New surface

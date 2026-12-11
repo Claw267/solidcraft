@@ -688,14 +688,40 @@ pub(super) fn surface_loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKin
         None | Some(Value::Null) => false,
         Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`adapt_guide` must be true or false"))?,
     };
-    if adapt_guide && (rails.is_empty() || continuity == [Continuity::G0; 2]) {
+    let guide_alignment = p
+        .get("guide_alignment")
+        .filter(|value| !value.is_null())
+        .map(|value| serde_json::from_value::<[bool; 2]>(value.clone()).map_err(|_| bad(cmd, "`guide_alignment` must be [first, last] booleans")))
+        .transpose()?;
+    if adapt_guide && guide_alignment.is_none() && (rails.is_empty() || continuity == [Continuity::G0; 2]) {
         return Err(bad(cmd, "guide adaptation needs a guide and a G1 or G2 end"));
+    }
+    if let Some(alignment) = guide_alignment
+        && alignment
+            .into_iter()
+            .zip(continuity)
+            .any(|(align, order)| align && (rails.len() != 1 || !matches!(order, Continuity::G1 | Continuity::G2)))
+    {
+        return Err(bad(cmd, "guide alignment needs one guide and G1 or G2 at each aligned end"));
     }
     let sampled_ends = match p.get("sampled_ends") {
         None | Some(Value::Null) => false,
         Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`sampled_ends` must be true or false"))?,
     };
-    Ok(FeatureKind::SurfaceLoft { sections, continuity, crown, rails, rail_fit, adapt_guide, faced, stays_surface, connectors, leave, sampled_ends })
+    Ok(FeatureKind::SurfaceLoft {
+        sections,
+        continuity,
+        crown,
+        rails,
+        rail_fit,
+        adapt_guide,
+        guide_alignment,
+        faced,
+        stays_surface,
+        connectors,
+        leave,
+        sampled_ends,
+    })
 }
 
 fn offset(s: &mut Session, p: &Value) -> Result<Value> {
