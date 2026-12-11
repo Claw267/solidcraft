@@ -205,15 +205,19 @@ fn fit_matched(
         }
     }
     let mut why = format!(
-        "filling this loop with one surface meeting its neighbours: the closest fit stays {:e} off the loop (tolerance {:e}), turns {:.4}° from \
-         its neighbours (tolerance {:.4}°) and misses their curvature by {:e} (tolerance {:e})",
-        best.deviation,
-        spec.tol,
-        best.angle.to_degrees(),
-        spec.angle_tol.to_degrees(),
-        best.curvature,
-        spec.curvature_tol
+        "filling this loop with one surface meeting its neighbours: the closest fit stays {:e} off the loop (tolerance {:e})",
+        best.deviation, spec.tol
     );
+    if best.measured_angle {
+        why += &format!(", turns {:.4}° from its neighbours (tolerance {:.4}°)", best.angle.to_degrees(), spec.angle_tol.to_degrees());
+    } else {
+        why += ", some tangent edges have no samples outside the corner transitions";
+    }
+    if best.measured_curvature {
+        why += &format!(", misses their curvature by {:e} (tolerance {:e})", best.curvature, spec.curvature_tol);
+    } else {
+        why += ", some curvature edges have no samples outside the corner transitions";
+    }
     if !points.is_empty() {
         why += &format!(", and stays {:e} off its interior points", best.point);
     }
@@ -234,16 +238,25 @@ struct Shortfall {
     angle: f64,
     curvature: f64,
     point: f64,
+    measured_angle: bool,
+    measured_curvature: bool,
 }
 
 impl Default for Shortfall {
     fn default() -> Shortfall {
-        Shortfall { deviation: f64::INFINITY, angle: f64::INFINITY, curvature: f64::INFINITY, point: f64::INFINITY }
+        Shortfall {
+            deviation: f64::INFINITY,
+            angle: f64::INFINITY,
+            curvature: f64::INFINITY,
+            point: f64::INFINITY,
+            measured_angle: true,
+            measured_curvature: true,
+        }
     }
 }
 
 impl Shortfall {
-    /// The closer of two, by how many times its tolerance each misses.
+    /// The closer of two, using the continuity samples available in each.
     fn min(self, other: Shortfall) -> Shortfall {
         let worst = |s: &Shortfall| s.deviation + s.angle + s.curvature + s.point;
         if worst(&other) < worst(&self) { other } else { self }
@@ -554,11 +567,14 @@ fn fit_round(
     let rim_points: Vec<Vec3> = all.iter().map(|(s, _)| s.p).collect();
     let rows = rows(all, &frame, blend_corners)?;
     let mixed_tangency = rows.iter().any(|r| r.gradient.is_some() && r.to_tangent_fade < r.to_clash && r.to_tangent_fade < FADE_SHARE);
-    let measured_curvature = !weighted
-        || rows.chunks(per_side).all(|side| {
-            !side.iter().any(|r| r.curvature.is_some())
-                || side.iter().any(|r| r.curvature.is_some() && !r.corner && r.to_corner >= FADE_SHARE && r.to_clash >= FADE_SHARE)
-        });
+    let measured_angle = rows.chunks(per_side).all(|side| {
+        !side.iter().any(|r| r.gradient.is_some()) || side.iter().any(|r| r.gradient.is_some() && !r.corner && r.to_tangent_fade >= FADE_SHARE)
+    });
+    let measured_curvature = rows.chunks(per_side).all(|side| {
+        !side.iter().any(|r| r.curvature.is_some())
+            || side.iter().any(|r| r.curvature.is_some() && !r.corner && r.to_corner >= FADE_SHARE && r.to_clash >= FADE_SHARE)
+    });
+    let curvature_covered = !weighted || measured_curvature;
     let uv: Vec<[f64; 2]> = rows.iter().map(|r| r.q).collect();
     check_projectable(&rim_points, &uv)?;
     let interior = points
@@ -630,7 +646,7 @@ fn fit_round(
         };
         if weighted
             && holds
-            && measured_curvature
+            && curvature_covered
             && level == MAX_MATCHED_SPANS
             && let Some(scales) = retry
             && let Ok((candidate, checked, gap)) = fit(scales)
@@ -641,9 +657,9 @@ fn fit_round(
             point = gap;
         }
         let [dev, ang, ang_all, cur, cur_all] = measured;
-        let s = Shortfall { deviation: dev, angle: ang, curvature: cur, point };
+        let s = Shortfall { deviation: dev, angle: ang, curvature: cur, point, measured_angle, measured_curvature };
         best = best.min(s);
-        if within(measured, point) && holds && measured_curvature {
+        if within(measured, point) && holds && curvature_covered {
             let surface = grid.surface(&heights, frame.o, frame.x, frame.y, frame.n)?;
             let fill = LoopFill {
                 surface,
