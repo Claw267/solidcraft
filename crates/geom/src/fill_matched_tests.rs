@@ -37,7 +37,7 @@ fn short_planar_edge_fades_only_at_its_incompatible_corner() {
     let frame = loop_frame(&rim).unwrap();
     let original = rows(&stations, &frame, true).unwrap();
     assert!(original[..per_side].iter().all(|r| r.to_corner < FADE_SHARE));
-    let local = planar_transition(&stations, &original, per_side, ANGLE).unwrap();
+    let local = planar_transition(&stations, &original, per_side, ANGLE, false).unwrap();
     assert_eq!(local[0].to_tangent_fade, 0.0);
     assert!(local[per_side / 2..per_side].iter().all(|r| r.to_corner >= FADE_SHARE && r.to_tangent_fade >= FADE_SHARE));
 }
