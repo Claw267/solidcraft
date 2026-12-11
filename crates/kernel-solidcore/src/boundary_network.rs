@@ -478,7 +478,58 @@ pub fn adapt_boundary_guide(path: &PointPath, sections: &[BoundaryCurve<'_>]) ->
 /// Match guide derivatives at the selected sections, ordered from first to last section,
 /// even if the guide curve itself runs in the opposite direction.
 pub fn align_boundary_guide(path: &PointPath, sections: &[BoundaryCurve<'_>], selected: [bool; 2]) -> Result<PointPath> {
-    aligned_guide(path, sections, Some(selected))
+    let cropped = if selected.contains(&true) { crop_straight_guide(path, sections)? } else { None };
+    aligned_guide(cropped.as_ref().unwrap_or(path), sections, Some(selected))
+}
+
+/// A straight rail can continue past a section. Keep only the part between the
+/// two outside sections when each of their edge chains gives a single crossing.
+fn crop_straight_guide(path: &PointPath, sections: &[BoundaryCurve<'_>]) -> Result<Option<PointPath>> {
+    let segments = path.segs()?;
+    let [seg] = segments.as_slice() else { return Ok(None) };
+    let (curve, _) = crate::datum::record_curve(seg)?;
+    if !matches!(curve, solidcore_record::brep::Curve::Line { .. }) {
+        return Ok(None);
+    }
+    let (a, b) = (seg.start(), seg.end());
+    let Some(direction) = (b - a).normalized() else { return Ok(None) };
+    let Some(first) = sections.first() else { return Ok(None) };
+    let Some(last) = sections.last() else { return Ok(None) };
+    let crossing = |section: &BoundaryCurve<'_>| -> Result<Option<Vec3>> {
+        let CurveSource::Edges { body, at } = &section.source else { return Ok(None) };
+        let (chain, _) = crate::surfaces::picked_chain(body, at)?;
+        let form = body.ops_body_result("loft guide", || KernelError::Invalid("a mesh has no loft section edges".into()))?;
+        let (ops, order) = &*form;
+        let mut point: Option<Vec3> = None;
+        for (index, _) in chain {
+            let hit = ops.closest_to_segment(order, &[], &[index], a.into(), b.into()).map_err(|e| crate::body::ops_failure("loft guide", e))?;
+            let Some(hit) = hit.filter(|hit| hit.distance <= CROSS_TOLERANCE) else { continue };
+            let Some(edge) = body.record().edges.get(index) else { continue };
+            // A rail running along an edge has no unique crossing.
+            let param = solidcore_ops::curve::closest_point_over(edge.parameters(), edge.interval, hit.to, CROSS_TOLERANCE).ok().flatten();
+            let Some(tangent) = param.and_then(|hit| ExactCurve::read(edge.parameters()).ok()?.derivs(hit.parameter)?.1.normalized()) else {
+                return Ok(None);
+            };
+            if tangent.cross(direction).len() <= 1e-6 {
+                return Ok(None);
+            }
+            let at = Vec3::from(hit.from);
+            if point.is_some_and(|p| p.dist(at) > CROSS_TOLERANCE) {
+                return Ok(None);
+            }
+            point = Some(at);
+        }
+        Ok(point)
+    };
+    let (Some(first), Some(last)) = (crossing(first)?, crossing(last)?) else { return Ok(None) };
+    if first.dist(last) <= CROSS_TOLERANCE {
+        return Ok(None);
+    }
+    let (from, to) = if (last - first).dot(direction) > 0.0 { (first, last) } else { (last, first) };
+    if from.dist(a) <= CROSS_TOLERANCE && to.dist(b) <= CROSS_TOLERANCE {
+        return Ok(None);
+    }
+    Ok(Some(PointPath { pieces: vec![crate::PathPiece::Segs(vec![PathSeg::Line { a: from, b: to }])] }))
 }
 
 fn aligned_guide(path: &PointPath, sections: &[BoundaryCurve<'_>], selected: Option<[bool; 2]>) -> Result<PointPath> {
@@ -1076,6 +1127,27 @@ mod tests {
         assert!((second(head, true) / 0.04).dist(second(middle, false) / 0.64) < 1e-10);
         for f in [0.0, 0.25, 0.5, 0.75, 1.0] {
             assert!(middle.point(f).unwrap().dist(original.point(0.2 + 0.8 * f).unwrap()) < 1e-12);
+        }
+    }
+
+    #[test]
+    fn aligning_a_straight_guide_accepts_an_overhang_at_either_end() {
+        let support = sheet();
+        let section = |label: &str, y, continuity| BoundaryCurve {
+            label: label.into(),
+            source: CurveSource::Edges { body: &support, at: vec![Vec3::new(5.0, y, 0.0)] },
+            continuity,
+            strength: 1.0,
+        };
+        let sections = [section("start", 0.0, Continuity::G2), section("end", -10.0, Continuity::G0)];
+        let endpoints = [Vec3::new(5.0, 3.0, 0.0), Vec3::new(5.0, -13.0, 0.0)];
+        let expected = [Vec3::new(5.0, 0.0, 0.0), Vec3::new(5.0, -10.0, 0.0)];
+        for [start, end] in [[0, 1], [1, 0]] {
+            let rail = PointPath { pieces: vec![crate::PathPiece::Segs(vec![PathSeg::Line { a: endpoints[start], b: endpoints[end] }])] };
+            let aligned = align_boundary_guide(&rail, &sections, [true, false]).unwrap().segs().unwrap();
+            let [span] = aligned.as_slice() else { panic!("expected the cropped straight rail") };
+            assert!(span.start().dist(expected[start]) < 1e-8);
+            assert!(span.end().dist(expected[end]) < 1e-8);
         }
     }
 
