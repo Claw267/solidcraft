@@ -13,6 +13,35 @@ fn spec() -> MatchedSpec {
     MatchedSpec { tol: TOL, angle_tol: ANGLE, curvature_tol: CURVATURE }
 }
 
+#[test]
+fn short_planar_edge_fades_only_at_its_incompatible_corner() {
+    let rim = [Vec3::ZERO, Vec3::X, Vec3::new(12.0, 0.0, 0.0), Vec3::new(0.0, 2.0, 1.0)];
+    let per_side = 20;
+    let mut stations = Vec::new();
+    for (side, &start) in rim.iter().enumerate() {
+        let end = rim[(side + 1) % rim.len()];
+        for i in 0..per_side {
+            stations.push((
+                Station {
+                    p: start + (end - start) * (i as f64 / per_side as f64),
+                    up: Vec3::Z,
+                    across: (side == 0).then_some(Across { leave: Vec3::Y, normal: Vec3::Z, bend: Some(Vec3::ZERO), jet: None }),
+                    strength: 0.5,
+                    corner: i == 0 && side != 1,
+                    clash: false,
+                },
+                i % 2 == 0,
+            ));
+        }
+    }
+    let frame = loop_frame(&rim).unwrap();
+    let original = rows(&stations, &frame, true).unwrap();
+    assert!(original[..per_side].iter().all(|r| r.to_corner < FADE_SHARE));
+    let local = planar_transition(&stations, &original, per_side, ANGLE).unwrap();
+    assert_eq!(local[0].to_tangent_fade, 0.0);
+    assert!(local[per_side / 2..per_side].iter().all(|r| r.to_corner >= FADE_SHARE && r.to_tangent_fade >= FADE_SHARE));
+}
+
 /// The hole a setback leaves at the corner of three rounds of radius `r` set back `s` (> r)
 /// along each edge of a corner at the origin, the solid below it in every axis: three sections
 /// of the rounds (quarter circles on the cylinders about the three edges) and three curves on the

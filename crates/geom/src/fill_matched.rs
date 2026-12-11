@@ -272,6 +272,7 @@ enum Round {
 
 /// A station as the fit takes it: its place over the plane, its height, and what the face beside
 /// it asks there, in the plane's terms.
+#[derive(Clone)]
 struct Row {
     q: [f64; 2],
     h: f64,
@@ -393,6 +394,49 @@ fn fade(share: f64) -> f64 {
     t * t * (3.0 - 2.0 * t)
 }
 
+/// Short planar G2 runs can lie entirely inside the fade of an adjoining G0 run. Keep
+/// the fade at an incompatible corner, measured along the constrained edge itself.
+fn planar_transition(all: &[(Station, bool)], rows: &[Row], per_side: usize, angle_tol: f64) -> Option<Vec<Row>> {
+    let mut constrained = rows.chunks(per_side).enumerate().filter(|(_, side)| side.iter().any(|r| r.gradient.is_some()));
+    let (side, segment) = constrained.next()?;
+    if constrained.next().is_some() {
+        return None;
+    }
+    let (gradient, normal) = segment.first()?.gradient?;
+    let start = side * per_side;
+    let end = start + segment.len();
+    let p = |i: usize| all[i % all.len()].0.p;
+    let origin = p(start);
+    let extent = origin.dist(p(end));
+    if extent <= 0.0
+        || (start..=end).any(|i| (p(i) - origin).dot(normal).abs() > 1e-10 * extent)
+        || segment.iter().any(|r| {
+            r.gradient.is_none_or(|(g, _)| (g[0] - gradient[0]).abs().max((g[1] - gradient[1]).abs()) > 1e-10)
+                || r.curvature.is_none_or(|(_, _, k)| k.abs() * extent > 1e-10)
+        })
+    {
+        return None;
+    }
+    let incompatible = |i: usize, next: usize| (p(i) - p(next)).normalized().is_some_and(|d| d.dot(normal).abs() > angle_tol.sin());
+    let fade_start = segment.first()?.corner && incompatible(start, start + all.len() - 1);
+    let fade_end = rows.get(end % rows.len())?.corner && incompatible(end, end + 1);
+    if !fade_start && !fade_end {
+        return None;
+    }
+    let distance = |i: usize| p(i).dist(p(i + 1));
+    let length: f64 = (start..end).map(distance).sum();
+    let mut result = rows.to_vec();
+    let mut offset = 0.0;
+    for (i, row) in result.get_mut(start..end)?.iter_mut().enumerate() {
+        let before = if fade_start { offset / length } else { 1.0 };
+        let after = if fade_end { 1.0 - offset / length } else { 1.0 };
+        row.to_corner = before.min(after);
+        row.to_tangent_fade = row.to_corner.min(row.to_clash);
+        offset += distance(start + i);
+    }
+    Some(result)
+}
+
 /// The height field's derivatives at `q`: `[h, h_u, h_v, h_uu, h_uv, h_vv]`.
 fn derivatives(grid: &Grid, heights: &[f64], q: [f64; 2]) -> Option<[f64; 6]> {
     let cu = *grid.count.first()?;
@@ -412,7 +456,16 @@ fn derivatives(grid: &Grid, heights: &[f64], q: [f64; 2]) -> Option<[f64; 6]> {
 }
 
 /// One grid's fit of the rows: the normal equations of the weighed rows and the energy.
-fn solve(grid: &Grid, rows: &[Row], cell: f64, level: usize, weighted: bool, scales: [f64; 2], points: &[([f64; 2], f64)]) -> SplineResult<Vec<f64>> {
+fn solve(
+    grid: &Grid,
+    rows: &[Row],
+    cell: f64,
+    level: usize,
+    weighted: bool,
+    scales: [f64; 2],
+    points: &[([f64; 2], f64)],
+    planar: bool,
+) -> SplineResult<Vec<f64>> {
     let [cu, cv] = grid.count;
     let n = cu * cv;
     let mut band = Band::new(n, 3 * cu + 3)?;
@@ -432,7 +485,7 @@ fn solve(grid: &Grid, rows: &[Row], cell: f64, level: usize, weighted: bool, sca
     let rim: Vec<_> = rows.iter().map(|r| r.q).collect();
     let refine = if weighted { level as f64 / MIN_SPANS as f64 } else { 1.0 };
     // On fine grids give the geometric data precedence over the fairness and strength terms.
-    let position_weight = (refine / 8.0).max(1.0) * scales[0];
+    let position_weight = (refine / 8.0).max(1.0) * scales[0] * if planar { 512.0 } else { 1.0 };
     let tangent_weight = (refine / 2.0).max(1.0) * scales[1];
     let curvature_weight = (refine / 4.0).max(1.0) * scales[0];
     for row in rows.iter().filter(|r| r.fitted) {
@@ -510,6 +563,30 @@ fn solve(grid: &Grid, rows: &[Row], cell: f64, level: usize, weighted: bool, sca
         let terms: Vec<_> =
             v.iter().enumerate().flat_map(|(b, &wv)| u.iter().enumerate().map(move |(a, &wu)| ((j + b) * cu + i + a, wu * wv))).collect();
         add(&terms, height, 4.0 * position_weight, &mut band, &mut rhs);
+    }
+    if planar {
+        // A bicubic reproduces a plane when its active control heights sample the plane
+        // at their knot averages. Anchor only cells along the held part of the edge.
+        let mut anchors = vec![None; n];
+        for row in rows.iter().filter(|r| r.fitted && !r.corner && r.to_tangent_fade >= FADE_SHARE) {
+            let Some((g, _)) = row.gradient else { continue };
+            let (Some((i, _)), Some((j, _))) = (grid.basis_derivative(0, row.q[0], 0), grid.basis_derivative(1, row.q[1], 0)) else {
+                return invalid("a plane constraint is off the grid");
+            };
+            for v in j..j + 4 {
+                for u in i..i + 4 {
+                    let h = row.h + g[0] * (grid.average(0, u) - row.q[0]) + g[1] * (grid.average(1, v) - row.q[1]);
+                    if let Some(anchor) = anchors.get_mut(v * cu + u) {
+                        *anchor = Some(h);
+                    }
+                }
+            }
+        }
+        for (i, height) in anchors.into_iter().enumerate() {
+            if let Some(height) = height {
+                add(&[(i, 1.0)], height, 24.0 * position_weight, &mut band, &mut rhs);
+            }
+        }
     }
     let lambda = FAIRNESS * fitted as f64 / n as f64 * grid.cell(0) * grid.cell(1);
     grid.add_energy(&mut band, lambda);
@@ -625,9 +702,9 @@ fn fit_round(
         }
         let grid = Grid::new(spans, lo, hi);
         let cell = grid.cell(0).max(grid.cell(1));
-        let fit = |scales| {
-            let heights = solve(&grid, &rows, cell, level, weighted, scales, &interior)?;
-            let measured = achieved(&grid, &heights, &rows, &frame)?;
+        let fit = |rows, scales, planar| {
+            let heights = solve(&grid, rows, cell, level, weighted, scales, &interior, planar)?;
+            let measured = achieved(&grid, &heights, rows, &frame)?;
             let point = interior.iter().try_fold(0.0_f64, |worst, &(q, height)| {
                 let [h, ..] = derivatives(&grid, &heights, q).ok_or_else(|| SplineError::Invalid("could not evaluate an interior point".into()))?;
                 Ok::<_, SplineError>(worst.max((h - height).abs()))
@@ -636,7 +713,7 @@ fn fit_round(
         };
         let within =
             |[dev, ang, _, cur, _]: [f64; 5], point: f64| dev <= spec.tol && ang <= spec.angle_tol && cur <= spec.curvature_tol && point <= spec.tol;
-        let (mut heights, mut measured, mut point) = fit([1.0, 1.0])?;
+        let (mut heights, mut measured, mut point) = fit(&rows, [1.0, 1.0], false)?;
         // Retry on the finest grid with more weight on the geometric constraints. Interior
         // points and mixed-continuity corner transitions can also leave curvature short.
         let retry = if interior.is_empty() && !mixed_tangency {
@@ -649,17 +726,33 @@ fn fit_round(
             && curvature_covered
             && level == MAX_MATCHED_SPANS
             && let Some(scales) = retry
-            && let Ok((candidate, checked, gap)) = fit(scales)
+            && let Ok((candidate, checked, gap)) = fit(&rows, scales, false)
             && within(checked, gap)
         {
             heights = candidate;
             measured = checked;
             point = gap;
         }
-        let [dev, ang, ang_all, cur, cur_all] = measured;
+        let [dev, ang, _, cur, _] = measured;
         let s = Shortfall { deviation: dev, angle: ang, curvature: cur, point, measured_angle, measured_curvature };
         best = best.min(s);
-        if within(measured, point) && holds && curvature_covered {
+        let mut accepted = within(measured, point) && holds && curvature_covered;
+        if !accepted
+            && weighted
+            && blend_corners
+            && !measured_curvature
+            && holds
+            && level == MAX_MATCHED_SPANS
+            && let Some(local) = planar_transition(all, &rows, per_side, spec.angle_tol)
+            && local.iter().any(|r| r.curvature.is_some() && !r.corner && r.to_tangent_fade >= FADE_SHARE)
+            && let Ok((candidate, checked, gap)) = fit(&local, [1.0, 1.0], true)
+            && within(checked, gap)
+        {
+            (heights, measured, point) = (candidate, checked, gap);
+            accepted = true;
+        }
+        if accepted {
+            let [dev, ang, ang_all, cur, cur_all] = measured;
             let surface = grid.surface(&heights, frame.o, frame.x, frame.y, frame.n)?;
             let fill = LoopFill {
                 surface,
