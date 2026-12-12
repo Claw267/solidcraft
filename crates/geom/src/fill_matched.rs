@@ -603,11 +603,13 @@ fn solve(
     if smooth_junctions {
         // The narrow cells of the sparse grid can concentrate bending just inside a
         // G0-to-matched corner. Add thin-plate energy there, tapering to zero over the
-        // surrounding cells. The boundary rows and their acceptance tests stay independent.
+        // surrounding cells. Extend a weaker penalty outside the trim so the underlying
+        // control net can also be sewn to another patch.
         const REACH: i32 = 12;
         const CORNER_ENERGY: f64 = 2048.0;
         let [du, dv] = [grid.cell(0), grid.cell(1)];
         let scale = (CORNER_ENERGY * lambda * du * dv).sqrt();
+        let limits = grid.knots.each_ref().map(|knots| (knots[0], knots[knots.len() - 1]));
         let count = rows.len();
         for (i, corner) in rows.iter().enumerate().filter(|(_, row)| row.corner) {
             if rows[(i + count - 1) % count].gradient.is_some() == rows[(i + 1) % count].gradient.is_some() {
@@ -617,9 +619,11 @@ fn solve(
                 for v in -REACH..=REACH {
                     let distance2 = f64::from(u * u + v * v) / f64::from(REACH * REACH);
                     let q = [corner.q[0] + (f64::from(u) + 0.25) * du, corner.q[1] + (f64::from(v) + 0.25) * dv];
-                    if distance2 >= 1.0 || !inside_loop(q, &rim) {
+                    if distance2 >= 1.0 || q.into_iter().zip(limits).any(|(x, (lo, hi))| x < lo || x > hi) {
                         continue;
                     }
+                    // The exterior contributes one sixteenth of the interior energy.
+                    let weight = scale * (1.0 - distance2) * if inside_loop(q, &rim) { 1.0 } else { 0.25 };
                     for (ru, rv, factor) in [(2, 0, 1.0), (1, 1, std::f64::consts::SQRT_2), (0, 2, 1.0)] {
                         let (Some((a, bu)), Some((b, bv))) = (grid.basis_derivative(0, q[0], ru), grid.basis_derivative(1, q[1], rv)) else {
                             return invalid("a corner energy sample is off the grid");
@@ -629,7 +633,7 @@ fn solve(
                             .enumerate()
                             .flat_map(|(j, &wv)| bu.iter().enumerate().map(move |(i, &wu)| ((b + j) * cu + a + i, wu * wv)))
                             .collect();
-                        add(&terms, 0.0, factor * scale * (1.0 - distance2), &mut band, &mut rhs);
+                        add(&terms, 0.0, factor * weight, &mut band, &mut rhs);
                     }
                 }
             }
