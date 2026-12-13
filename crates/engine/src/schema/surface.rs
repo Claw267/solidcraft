@@ -1202,7 +1202,7 @@ pub struct PatchParams {
     #[serde(default, deserialize_with = "patch_edges", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "patch_edges_schema")]
     pub edges: Option<FacePoints>,
-    #[serde(default, deserialize_with = "patch_groups")]
+    #[serde(default, deserialize_with = "patch_groups", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "patch_groups_schema")]
     pub groups: Option<Vec<u32>>,
     /// The body whose edges `edges` picks. Default: the only body, else the last one.
