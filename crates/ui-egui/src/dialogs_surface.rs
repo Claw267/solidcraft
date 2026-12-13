@@ -175,6 +175,7 @@ crate::dialog_descriptor::dialog_descriptors! {
             Patch {
                 continuity: Continuity,
                 edges: Vec<PatchEdge>,
+                groups: Vec<PatchGroup>,
             },
             RefinedWeld,
             Unstitch,
@@ -331,6 +332,51 @@ pub struct PatchEdge {
     pub g: Continuity,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct PatchGroup {
+    pick: Sel,
+    number: String,
+}
+
+fn patch_group_number(value: &str) -> Option<u32> {
+    value.trim().parse::<u32>().ok().filter(|&number| number > 0)
+}
+
+fn patch_group_rows(host: &mut impl ToolBody, groups: &mut Vec<PatchGroup>, picks: &[Sel]) {
+    groups.retain(|group| picks.contains(&group.pick));
+    if picks.len() < 2 || picks.iter().any(|pick| !matches!(pick, Sel::Edge { .. })) {
+        return;
+    }
+    let mut used: std::collections::BTreeSet<u32> = groups.iter().filter_map(|group| patch_group_number(&group.number)).collect();
+    let mut next = 1;
+    for pick in picks {
+        if groups.iter().any(|group| group.pick == *pick) {
+            continue;
+        }
+        while used.contains(&next) {
+            next += 1;
+        }
+        used.insert(next);
+        groups.push(PatchGroup { pick: pick.clone(), number: next.to_string() });
+    }
+    let rows = groups
+        .iter()
+        .enumerate()
+        .filter_map(|(i, group)| match &group.pick {
+            Sel::Edge { body, index, .. } => Some((format!("pa_group_{i}"), format!("{body} · edge {index}"))),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let count = groups.iter().filter_map(|group| patch_group_number(&group.number)).collect::<std::collections::BTreeSet<_>>().len().to_string();
+    let mut children = vec![Field::value("pa_group_count", "ui.patch_contour_group_count", &count)];
+    children.extend(rows.iter().zip(groups).map(|((id, label), group)| Field::text(id, label, &mut group.number, "")));
+    render(host, [Field::section("pa_groups", "ui.patch_contour_groups", false, children)]);
+}
+
+fn patch_group_at(groups: &[PatchGroup], pick: &Sel) -> Option<u32> {
+    groups.iter().find(|group| group.pick == *pick).and_then(|group| patch_group_number(&group.number))
+}
+
 /// What each dialog's continuity rows offer: the orders its construction builds, from the
 /// kernel's table, so an order a construction learns shows up by itself.
 fn patch_orders() -> Vec<Continuity> {
@@ -352,7 +398,7 @@ fn patch_edge_holds(e: &PatchEdge, x: &Sel) -> bool {
 /// picks names it, with the same picker. An edge follows the Continuity row until its own row is
 /// set to another level; setting it back to the row's level makes it follow again. Shown folded,
 /// as most patches meet every edge alike.
-fn patch_edge_rows(host: &mut impl ToolBody, all: Continuity, own: &mut Vec<PatchEdge>, picks: &[Sel]) {
+fn patch_edge_rows(host: &mut impl ToolBody, all: Continuity, own: &mut Vec<PatchEdge>, picks: &[Sel], groups: &[PatchGroup]) {
     let edges: Vec<(&String, usize, Vec3)> =
         picks.iter().filter_map(|x| if let Sel::Edge { body, index, point } = x { Some((body, *index, *point)) } else { None }).collect();
     // What is not on a picked edge goes, so a row never stands for an edge that is not there.
@@ -361,30 +407,60 @@ fn patch_edge_rows(host: &mut impl ToolBody, all: Continuity, own: &mut Vec<Patc
     if edges.len() < 2 || edges.len() != picks.len() {
         return;
     }
+    let mut by_number = std::collections::BTreeMap::new();
+    let mut members = Vec::<Vec<usize>>::new();
+    let mut row_at = Vec::with_capacity(picks.len());
+    for (i, pick) in picks.iter().enumerate() {
+        let row = patch_group_at(groups, pick).map_or_else(|| members.len(), |number| *by_number.entry(number).or_insert(members.len()));
+        if row == members.len() {
+            members.push(Vec::new());
+        }
+        members[row].push(i);
+        row_at.push(row);
+    }
     let orders = patch_orders();
     let levels = levels(&orders);
     let help = continuity_help(levels, None);
-    let rows: Vec<(String, String)> =
-        edges.iter().enumerate().map(|(n, (body, index, _))| (format!("pa_cont_edge_{n}"), format!("{body} · edge {index}"))).collect();
-    let before: Vec<usize> = edges
+    let rows: Vec<_> = members
         .iter()
-        .map(|(body, _, point)| {
-            let g = own.iter().find(|e| e.body == **body && e.point == *point).map_or(all, |e| e.g);
-            levels.index(g.order())
+        .filter_map(|row| {
+            let &i = row.first()?;
+            let (body, index, _) = edges[i];
+            let label = if row.len() > 1 {
+                let group = patch_group_at(groups, &picks[i])?;
+                format!("{} {group}", tr!("ui.patch_contour_group"))
+            } else {
+                format!("{body} · edge {index}")
+            };
+            Some((format!("pa_cont_edge_{i}"), label))
         })
         .collect();
+    let row_for = |edge: &PatchEdge| picks.iter().position(|pick| patch_edge_holds(edge, pick)).map(|i| row_at[i]);
+    let mut before = vec![None; members.len()];
+    for edge in own.iter() {
+        if let Some(row) = row_for(edge) {
+            before[row].get_or_insert(levels.index(edge.g.order()));
+        }
+    }
+    let default = levels.index(all.order());
+    let before: Vec<_> = before.into_iter().map(|value| value.unwrap_or(default)).collect();
     let mut chosen = before.clone();
-    let children: Vec<Field> =
+    let children =
         rows.iter().zip(chosen.iter_mut()).map(|((id, label), index)| Field::choice(id, label, index, levels.labels()).with_help(&help)).collect();
     render(host, [Field::section("pa_edges", "ui.patch_edge_continuity", false, children)]);
-    for ((body, _, point), (now, was)) in edges.iter().zip(chosen.iter().zip(&before)) {
+    for (row, (now, was)) in chosen.iter().zip(&before).enumerate() {
         if now == was {
             continue;
         }
-        let Some(g) = Continuity::from_order(levels.at(*now)) else { continue };
-        own.retain(|e| !(e.body == **body && e.point == *point));
+        let Some(g) = Continuity::from_order(levels.at(*now)) else {
+            continue;
+        };
+        own.retain(|edge| row_for(edge) != Some(row));
         if g != all {
-            own.push(PatchEdge { body: (*body).clone(), point: *point, g });
+            for &i in &members[row] {
+                let (body, _, point) = edges[i];
+                own.push(PatchEdge { body: body.clone(), point, g });
+            }
         }
     }
 }
@@ -585,7 +661,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         "surface.midsurface" => Surf::Midsurface(crate::dialogs_midsurface::MidOpts::default()),
         "surface.blend" => Surf::Blend { continuity: [Continuity::G1; 2], bulge: [0.0, 0.0], stitch: false },
         "surface.boundary" => Surf::Boundary { continuity: Continuity::G1, join: false, curves: Vec::new() },
-        "surface.patch" => Surf::Patch { continuity: Continuity::G0, edges: Vec::new() },
+        "surface.patch" => Surf::Patch { continuity: Continuity::G0, edges: Vec::new(), groups: Vec::new() },
         "form.refined_weld" => Surf::RefinedWeld,
         "surface.unstitch" => Surf::Unstitch,
         "surface.reverse_normal" => Surf::ReverseNormal,
@@ -790,9 +866,10 @@ pub(crate) fn rows(
                 )],
             );
         }
-        Surf::Patch { continuity, edges } => {
+        Surf::Patch { continuity, edges, groups } => {
+            patch_group_rows(host, groups, items(inputs, 0));
             continuity_row_noted(host, "Continuity", "pa_cont", continuity, &patch_orders(), Some(&patch_corner_note()));
-            patch_edge_rows(host, *continuity, edges, items(inputs, 0));
+            patch_edge_rows(host, *continuity, edges, items(inputs, 0), groups);
         }
         Surf::Blend { continuity, bulge, stitch } => {
             let [from, to] = continuity;
@@ -1251,7 +1328,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
                 }
             }
         }
-        Surf::Patch { continuity, edges: own } => {
+        Surf::Patch { continuity, edges: own, groups } => {
             need(0, "a boundary (sketch profiles, a loop of 3D curves or a loop of edges)")?;
             let picks = items(inputs, 0);
             let profiles: Vec<(u64, usize)> = picks.profiles();
@@ -1264,10 +1341,25 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
                 let edges: Vec<Value> = picks.edge_points().into_iter().map(pt).collect();
                 let body = picks.iter().find_map(|x| if let Sel::Edge { body, .. } = x { Some(body.clone()) } else { None });
                 let mut p = json!({"edges": edges, "body": body});
+                let mut shared_orders = std::collections::BTreeSet::new();
+                if !groups.is_empty() && picks.iter().all(|pick| groups.iter().any(|group| group.pick == *pick)) {
+                    let numbers = picks
+                        .iter()
+                        .map(|pick| patch_group_at(groups, pick).ok_or_else(|| tr!("ui.patch_group_positive").to_string()))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    if numbers.iter().zip(1..).any(|(&number, default)| number != default) {
+                        p["groups"] = json!(numbers);
+                    }
+                }
                 // The edges with a continuity of their own go as `{all, edges}`, the rest as one word.
                 let own: Vec<Value> = own
                     .iter()
-                    .filter(|e| picks.iter().any(|x| patch_edge_holds(e, x)))
+                    .filter(|e| {
+                        let Some(pick) = picks.iter().find(|pick| patch_edge_holds(e, pick)) else {
+                            return false;
+                        };
+                        patch_group_at(groups, pick).is_none_or(|group| shared_orders.insert(group))
+                    })
                     .map(|e| json!({"edge": pt(e.point), "g": e.g.as_str()}))
                     .collect();
                 if !own.is_empty() {
@@ -1825,7 +1917,15 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
             if through.len() != points.len() {
                 extra.insert("points".into(), json!(points.iter().map(|p| pt(p.0)).collect::<Vec<_>>()));
             }
-            let k = Surf::Patch { continuity: continuity.all, edges: own };
+            let groups = edges
+                .iter()
+                .zip(&continuity.groups)
+                .filter_map(|(point, number)| {
+                    let pick = sels.iter().find(|pick| matches!(pick, Sel::Edge { point: at, .. } if *at == point.0))?;
+                    Some(PatchGroup { pick: pick.clone(), number: number.to_string() })
+                })
+                .collect();
+            let k = Surf::Patch { continuity: continuity.all, edges: own, groups };
             let mut ins = inputs(&k);
             for (input, picks) in ins.iter_mut().zip([sels, through]) {
                 input.items = picks;

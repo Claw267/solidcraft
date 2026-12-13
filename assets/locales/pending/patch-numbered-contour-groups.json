@@ -1,0 +1,14 @@
+{
+  "en": {
+    "ui.patch_contour_group": "Contour group",
+    "ui.patch_contour_group_count": "Group count",
+    "ui.patch_contour_groups": "Contour groups",
+    "ui.patch_group_positive": "Each contour group needs a positive whole number."
+  },
+  "it": {
+    "ui.patch_contour_group": "Gruppo del contorno",
+    "ui.patch_contour_group_count": "Numero di gruppi",
+    "ui.patch_contour_groups": "Gruppi del contorno",
+    "ui.patch_group_positive": "Ogni gruppo del contorno richiede un numero intero positivo."
+  }
+}

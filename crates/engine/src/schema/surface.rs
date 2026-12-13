@@ -1134,6 +1134,26 @@ fn patch_edges_schema(generator: &mut SchemaGenerator) -> Schema {
     })
 }
 
+pub(crate) fn patch_group_numbers(value: &Value) -> Result<Vec<u32>, &'static str> {
+    let message = "`groups` must list 1 to 10000 positive group numbers";
+    let numbers = value.as_array().filter(|list| (1..=MAX_PICKS).contains(&list.len())).ok_or(message)?;
+    numbers.iter().map(|n| n.as_u64().and_then(|n| u32::try_from(n).ok()).filter(|&n| n > 0).ok_or(message)).collect()
+}
+
+fn patch_groups<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<u32>>, D::Error> {
+    patch_group_numbers(&Value::deserialize(d)?).map(Some).map_err(|why| D::Error::custom(whole(why)))
+}
+
+fn patch_groups_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "description": "One positive number per contour pick, in pick order. Picks with the same number share continuity. With groups, a continuity override must use an exact contour pick.",
+        "type": "array",
+        "items": {"type": "integer", "minimum": 1, "maximum": u32::MAX},
+        "minItems": 1,
+        "maxItems": MAX_PICKS
+    })
+}
+
 /// A patch's `profiles_3d`: 1 to 128 indices of the sketch's planar 3D loops, as listed by
 /// `sketch.inspect`, read as `profiles_3d_param` reads it, with its messages.
 fn patch_profiles_3d<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
@@ -1182,6 +1202,9 @@ pub struct PatchParams {
     #[serde(default, deserialize_with = "patch_edges", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "patch_edges_schema")]
     pub edges: Option<FacePoints>,
+    #[serde(default, deserialize_with = "patch_groups")]
+    #[schemars(schema_with = "patch_groups_schema")]
+    pub groups: Option<Vec<u32>>,
     /// The body whose edges `edges` picks. Default: the only body, else the last one.
     #[serde(default)]
     pub body: Option<String>,
@@ -1207,7 +1230,7 @@ pub struct PatchResult {
     /// How much fuller a fitted patch's middle was made (the call's `crown`, 0 by default).
     pub crown: f64,
     /// How the patch meets the faces beside its loop: `all` when it is not g0, and the edges
-    /// picked with their own `g`; `{}` when every edge is g0.
+    /// picked with their own `g`, and the contour `groups` when assigned.
     #[schemars(schema_with = "patch_continuity_reply_schema")]
     pub continuity: solidcraft_doc::PatchContinuity,
 }
@@ -1219,8 +1242,8 @@ fn patch_continuity_reply_schema(generator: &mut SchemaGenerator) -> Schema {
         "required": ["edge", "g"]
     });
     json_schema!({
-        "description": "How the patch meets the faces beside its loop: `all` when it is not g0, and the edges picked with their own `g`; `{}` when every edge is g0.",
+        "description": "How the patch meets the faces beside its loop: `all` when it is not g0, the edges picked with their own `g`, and the contour `groups` when assigned.",
         "type": "object",
-        "properties": {"all": patch_word(), "edges": {"type": "array", "items": entry}}
+        "properties": {"all": patch_word(), "edges": {"type": "array", "items": entry}, "groups": patch_groups_schema(generator)}
     })
 }

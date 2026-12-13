@@ -177,10 +177,16 @@ pub static COMMANDS: &[CommandSpec] = &[
 fn patch(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.patch";
     let crown = crown_param(p, cmd)?;
-    let continuity = patch_continuity(p, cmd)?;
+    let mut continuity = patch_continuity(p, cmd)?;
     let points: Vec<Position> = patch_points(p, cmd)?.into_iter().map(Position).collect();
     let profiles_3d = profiles_3d_param(p, cmd)?;
     let edges: Vec<cad_values::Vec3> = p.get("edges").and_then(Value::as_array).map(|a| a.iter().filter_map(vec3).collect()).unwrap_or_default();
+    if let Some(groups) = p.get("groups") {
+        continuity.groups = crate::schema::surface::patch_group_numbers(groups).map_err(|why| bad(cmd, why))?;
+        if continuity.groups.len() != edges.len() {
+            return Err(bad(cmd, "`groups` needs one number per contour pick in `edges`"));
+        }
+    }
     let mut v = if !edges.is_empty() {
         if !profiles_3d.is_empty() {
             return Err(bad(cmd, "`profiles_3d` is for a patch on a sketch"));
@@ -271,8 +277,8 @@ fn patch_continuity(p: &Value, cmd: &str) -> Result<PatchContinuity> {
     };
     match p.get("continuity") {
         None => Ok(PatchContinuity::default()),
-        Some(v) if v.is_string() => Ok(PatchContinuity { all: patch_order(Some(v), cmd)?, edges: Vec::new() }),
-        Some(v) if v.is_array() => Ok(PatchContinuity { all: Continuity::G0, edges: edges(v)? }),
+        Some(v) if v.is_string() => Ok(PatchContinuity { all: patch_order(Some(v), cmd)?, ..PatchContinuity::default() }),
+        Some(v) if v.is_array() => Ok(PatchContinuity { edges: edges(v)?, ..PatchContinuity::default() }),
         Some(v) if v.is_object() => {
             let all = match v.get("all") {
                 None => Continuity::G0,
@@ -282,7 +288,7 @@ fn patch_continuity(p: &Value, cmd: &str) -> Result<PatchContinuity> {
                 None => Vec::new(),
                 Some(list) => edges(list)?,
             };
-            Ok(PatchContinuity { all, edges })
+            Ok(PatchContinuity { all, edges, ..PatchContinuity::default() })
         }
         Some(_) => {
             let levels = solidcraft_kernel::continuity_levels(Construction::Patch);
@@ -6125,6 +6131,34 @@ mod tests {
         run(&mut s, "surface.unstitch", json!({"body": "Tube", "faces": [[0, 0, 30]]}));
         let rim: Vec<Value> = (0..8).map(|k| f64::from(k) * 0.785).map(|a| json!([10.0 * a.det_cos(), 10.0 * a.det_sin(), 30.0])).collect();
         (s, json!(rim))
+    }
+
+    #[test]
+    fn patch_contour_groups_share_continuity_and_survive_reopen() {
+        let (mut s, rim) = open_tube();
+        let groups = [7; 8];
+        let first = &rim[0];
+        let second = &rim[1];
+        let reply = run(
+            &mut s,
+            "surface.patch",
+            json!({"edges": rim, "body": "Tube", "groups": groups, "continuity": [{"edge": first, "g": "g1"}], "body_name": "GroupedCap"}),
+        );
+        assert_eq!(reply["continuity"]["groups"], json!(groups));
+        let doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+        let reopened = Session::new(doc);
+        let state = reopened.world_state().unwrap();
+        let cap = state.body("GroupedCap").unwrap();
+        let area = cap.body.mesh(&solidcraft_kernel::MeshTolerance::chord(0.05)).unwrap().measure().area;
+        assert!(area > std::f64::consts::PI * 120.0, "the group carries G1 around the rim: {area}");
+        assert!(
+            s.execute(
+                "surface.patch",
+                &json!({"edges": rim, "body": "Tube", "groups": groups, "continuity": [{"edge": first, "g": "g1"}, {"edge": second, "g": "g2"}]})
+            )
+            .is_err(),
+            "a group cannot have two continuity orders"
+        );
     }
 
     /// `surface.patch continuity` and `points`: the tube's open end capped G1, per-edge

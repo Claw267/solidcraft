@@ -3569,9 +3569,8 @@ pub enum FeatureKind {
         /// exact plane whatever this says).
         #[serde(default, skip_serializing_if = "is_zero")]
         crown: f64,
-        /// How a patch on edges meets the faces beside its loop (G0 everywhere by default, and
-        /// then not saved).
-        #[serde(default, skip_serializing_if = "PatchContinuity::is_g0")]
+        /// How a patch on edges meets the faces beside its loop, with optional contour groups.
+        #[serde(default, skip_serializing_if = "PatchContinuity::is_default")]
         continuity: PatchContinuity,
         /// Points a patch on edges passes through.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -4602,6 +4601,9 @@ pub struct PatchContinuity {
     pub all: Continuity,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub edges: Vec<EdgeContinuity>,
+    /// One group number per contour pick, in pick order. Equal numbers share continuity.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<u32>,
 }
 
 /// One edge of a patch's loop (a point on it) and how the patch meets the face beside it.
@@ -4613,7 +4615,7 @@ pub struct EdgeContinuity {
 
 impl Default for PatchContinuity {
     fn default() -> PatchContinuity {
-        PatchContinuity { all: Continuity::G0, edges: Vec::new() }
+        PatchContinuity { all: Continuity::G0, edges: Vec::new(), groups: Vec::new() }
     }
 }
 
@@ -4621,6 +4623,39 @@ impl PatchContinuity {
     /// G0 everywhere: the patch only meets its edges.
     pub fn is_g0(&self) -> bool {
         self.all == Continuity::G0 && self.edges.iter().all(|e| e.g == Continuity::G0)
+    }
+
+    fn is_default(&self) -> bool {
+        self.groups.is_empty() && self.is_g0()
+    }
+
+    /// Expand each group override to the contour picks the kernel reads.
+    pub(crate) fn resolved_edges(&self, picks: &[Position]) -> Result<Vec<(Vec3, Continuity)>> {
+        use std::collections::BTreeMap;
+
+        if self.groups.is_empty() {
+            return Ok(self.edges.iter().map(|edge| (edge.edge.0, edge.g)).collect());
+        }
+        if self.groups.len() != picks.len() || self.groups.contains(&0) {
+            return Err(DocError::Invalid("patch groups need one positive number per contour pick".into()));
+        }
+        // The group belongs to the exact pick. Keep its two representations of zero equivalent.
+        let key = |p: Position| [p.x, p.y, p.z].map(|v| if v == 0.0 { 0 } else { v.to_bits() });
+        let mut group_at = BTreeMap::new();
+        for (&pick, &group) in picks.iter().zip(&self.groups) {
+            if group_at.insert(key(pick), group).is_some_and(|previous| previous != group) {
+                return Err(DocError::Invalid("one patch contour pick cannot belong to two groups".into()));
+            }
+        }
+        let mut orders = BTreeMap::new();
+        for edge in &self.edges {
+            let group =
+                group_at.get(&key(edge.edge)).ok_or_else(|| DocError::Invalid("patch continuity with groups must refer to a contour pick".into()))?;
+            if orders.insert(*group, edge.g).is_some_and(|previous| previous != edge.g) {
+                return Err(DocError::Invalid(format!("patch contour group {group} has different continuity orders")));
+            }
+        }
+        Ok(picks.iter().zip(&self.groups).filter_map(|(pick, group)| orders.get(group).map(|&order| (pick.0, order))).collect())
     }
 }
 

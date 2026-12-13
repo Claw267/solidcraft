@@ -120,6 +120,7 @@ pub(super) fn eval_refined_weld(
 pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelState, warning: &mut Option<String>) -> Result<()> {
     match &f.kind {
         FeatureKind::Patch { sketch, profiles, profiles_3d, body, edges, crown, continuity, points } => {
+            let orders = continuity.resolved_edges(edges)?;
             let mut made = Vec::new();
             if let Some(sk) = sketch {
                 let ss = super::require_sketch(doc, st, sk.0, "sketch")?;
@@ -139,15 +140,10 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 let i = body_at(st, body, &crate::plain(edges))?;
                 let b = st.bodies.get(i).ok_or_else(|| DocError::Invalid("body".into()))?;
                 // A design may carry an order the fill does not build yet: refused, not built lower.
-                for g in std::iter::once(continuity.all).chain(continuity.edges.iter().map(|e| e.g)) {
+                for g in std::iter::once(continuity.all).chain(orders.iter().map(|&(_, g)| g)) {
                     kernel::built_by(g, kernel::Construction::Patch).map_err(kernel::KernelError::from)?;
                 }
-                let spec = kernel::PatchSpec {
-                    continuity: continuity.all,
-                    edges: continuity.edges.iter().map(|e| (e.edge.0, e.g)).collect(),
-                    points: crate::plain(points),
-                    crown: *crown,
-                };
+                let spec = kernel::PatchSpec { continuity: continuity.all, edges: orders, points: crate::plain(points), crown: *crown };
                 // The loop's picks may also lie on the other surfaces (#23659): the kernel sews
                 // the ones they lie on to the named body for the fill.
                 let others = st.bodies.iter().enumerate().filter(|(k, o)| *k != i && o.body.is_surface()).map(|(_, o)| &o.body);
