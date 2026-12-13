@@ -16,7 +16,7 @@
 //! The panel and viewport reuse curve groups until the selection or document revision changes.
 //! Picks that make no curves (the command says why) list as picks, as every dialog lists them,
 //! so each can still be removed.
-//! Patch uses the same reference cards, with a separate continuity choice for each picked edge.
+//! Patch uses the same reference cards for the contour groups and their continuity settings.
 
 use crate::SolveApp;
 use crate::dialogs::tool_body::{PickLayout, ToolBody, picks_range, render};
@@ -447,7 +447,7 @@ fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody, i: usize) -> b
                 Field::reference_card(&draft.key, &draft.summary, if patch { "surface_patch" } else { "surface_boundary" }, true, children)
                     .with_card_hover(&mut draft.hovered)
                     .with_card_activation(&mut draft.activated)
-                    .with_card_delete(solidcraft_panel_layout::form::CardDelete {
+                    .with_card_delete(solidcraft_ui_intent::form::CardDelete {
                         tooltip: solidcraft_ui_text::tr_label("Remove"),
                         target: &draft.delete_target,
                         clicked: &mut draft.removed,
